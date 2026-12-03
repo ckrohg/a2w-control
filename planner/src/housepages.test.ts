@@ -186,6 +186,10 @@ process.on("exit", () => { if (!finished) { console.error("housepages.test.ts: s
     await r.tankCold();
     assert.equal(r.heard.length, 1);
     assert.match(r.heard[0].body, /~75 min/, "this cycle's numbers");
+    // the minutes count polls below 113 °F (housealarms.ts DHW_SHORTFALL_F), so the text names 113, not the DHW-ready floor
+    assert.match(r.heard[0].body, /^Buffer 108°F, below 113°F for ~75 min \(the DHW-ready floor is 116°F\)/);
+    assert.ok(r.heard[0].facts?.some(([k, v]) => k === "Below 113 °F for" && v === "75 min"));
+    assert.ok(r.heard[0].facts?.some(([k, v]) => k === "Tank" && v === "108 °F"), "the tank reading alone: it was not 108 °F for 75 min");
     await r.tankCold(2);
     assert.equal(r.tried.length, 4, "heard: never sent again");
     await r.tankBack();

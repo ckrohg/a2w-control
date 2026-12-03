@@ -3,8 +3,8 @@
  * plus per-pump daily health so a slow decline shows. Every existing alarm keys on a fault code (fault_called, self-heal)
  * or on a pump NOT running while called (stage_unserved, all_idle). Nothing looked at whether a running pump makes heat.
  *
- * Five window checks per poll, from the mirror's `readings` (bridge-derived state + temps, ~60 s) and `span_readings`
- * (SPAN local, ~25 s, consumption NEGATIVE — magnitude used throughout), plus the HBX tank for called_tank_flat:
+ * Seven window checks per poll, from the mirror's `readings` (bridge-derived state + temps, ~60 s) and `span_readings`
+ * (SPAN local, ~25 s, consumption NEGATIVE — magnitude used throughout), plus the HBX series for the last three:
  *   running_no_lift  — heating steadily 15 min (≥ 5 min into the run, ≥ 5 min after defrost) at ≥ 1 kW, mean ΔT < 1.5 °C
  *   heating_no_draw  — reports heating ≥ 7 min, SPAN 5-min mean < 1 kW
  *   idle_draw        — reports idle/off ≥ 10 min, SPAN 9-min mean > 1 kW (stuck contactor, internal heater)
@@ -23,6 +23,16 @@
  *                      HBX rotation lets either stage lead (stageNeverCalledVerdicts). Not judged during a deliberate stop
  *                      (#212), a lowering of the curve (a setback), a spell without heat demand or above WWSD (the HBX
  *                      calls nothing then and the tank coasts — "staging didn't call it (normal)"), or blind/stale data
+ *   one_pump_losing  — Sun 2026-11-29: stage 1 called 20:50, HP1 at full power (~4.5 kW, one defrost), the tank fell
+ *                      120 → 92 °F, and HP2 sat online and idle until ~22:00 because the HBX waits lagT before adding the
+ *                      lag stage. Nothing fired: stagewatch has no clock for an uncalled stage, called_tank_flat is "ok"
+ *                      when the pump lifts, the backup gate's floor rule needs every available pump engaged. Trips after
+ *                      2 consecutive HBX polls on which ONE mapped stage has been called alone for ≥ 20 min with its pump
+ *                      engaged, another mapped pump is online and idle (not faulted, not switched off, #212), the tank
+ *                      is ≥ 8 °F under the CURVE IN FORCE and fell ≥ 3 °F in the last 20 min. Once open it stays open
+ *                      until the second stage is called, the tank is back within 8 °F, or the call ends
+ *                      (evaluateOnePumpLosing). Unlike the rest, the ONE_PUMP_* thresholds are DESIGN figures from that
+ *                      one night, not measured against history yet: the shadow record is what tunes them
  * Thresholds are MEASURED: knowledge/reference/pump-health-baseline-20261019.md. A window whose data is stale or gappy is
  * "unknown" and moves nothing — the stagewatch rule: a blind spell never opens or closes an episode.
  * The daily rollup (rollupDay) and trend (trend) feed /health.pump_health and the daily digest. Pure — no I/O.
@@ -56,6 +66,12 @@ export const PH = {
   STAGE_IDLE_DEADBAND_F: 3,     // "below target" = more than this under the curve in force (the HBX calls at target − htDif/2 = −2 °F)
   STAGE_IDLE_SETBACK_F: 3,      // a curve change that lowers the target by more than this is a setback (stale-target ADOPTION_TOLERANCE_F)
   STAGE_IDLE_MIN_SAMPLES: 18,   // of the 24 five-minute HBX polls in 2 h
+  ONE_PUMP_CALL_S: 20 * 60,     // one_pump_losing: one mapped stage called alone at every HBX poll this far back
+  ONE_PUMP_FALL_WINDOW_S: 20 * 60, // … the tank's fall is measured over this
+  ONE_PUMP_FALL_F: 3,           // … and is at least this much (Nov 29: ~13 °F per 20 min)
+  ONE_PUMP_BELOW_F: 8,          // the tank at least this far under the curve in force; back inside it = recovered
+  ONE_PUMP_POLLS: 2,            // consecutive HBX polls on which all of it holds
+  ONE_PUMP_POLL_SLACK_S: 60,    // a 5-min poll lands a few seconds either side of the 20-min mark
   /** how far back index.ts must read for every window above */
   LOOKBACK_S: 80 * 60,          // called_tank_flat: 45-min window + 30-min persistence + margin
   TANK_LOOKBACK_S: 2 * 3600 + 10 * 60, // the HBX series: stage_never_called's 2 h + margin
@@ -63,8 +79,8 @@ export const PH = {
 
 export const TREND = { CUR_DAYS: 7, BASE_DAYS: 14, MIN_RUN_H: 2, DRIFT_PCT: 20, SHORT_CYCLE_STARTS_60: 6, BIN_C: 5 } as const;
 
-export type CheckKind = "running_no_lift" | "heating_no_draw" | "idle_draw" | "defrost_overlong" | "called_tank_flat" | "stage_never_called";
-export const CHECK_KINDS: readonly CheckKind[] = ["running_no_lift", "heating_no_draw", "idle_draw", "defrost_overlong", "called_tank_flat", "stage_never_called"];
+export type CheckKind = "running_no_lift" | "heating_no_draw" | "idle_draw" | "defrost_overlong" | "called_tank_flat" | "stage_never_called" | "one_pump_losing";
+export const CHECK_KINDS: readonly CheckKind[] = ["running_no_lift", "heating_no_draw", "idle_draw", "defrost_overlong", "called_tank_flat", "stage_never_called", "one_pump_losing"];
 
 export interface PumpReading { ts: number; online: boolean; state: string | null; inlet_c: number | null; outlet_c: number | null; ambient_c: number | null }
 /** raw SPAN power_w — consumption is NEGATIVE on this panel; every use takes the magnitude */
@@ -375,6 +391,148 @@ export function stageNeverCalledVerdicts(stageMap: Record<string, string>, hbx: 
   return Object.entries(stageMap).map(([stage, pumpId]) => evaluateStageNeverCalled(stage, pumpId, hbx, curves, stopped, nowS));
 }
 
+/**
+ * one_pump_losing for one stage → pump, at `now` (Sun 2026-11-29: HP1 at full power on stage 1, the tank 120 → 92 °F, HP2
+ * online and idle for ~70 min while the HBX waited lagT). ONE clock throughout: index.ts passes the Pi clock, with the HBX
+ * series and the curve versions shifted onto it like called_tank_flat's tank. `readings` = the mirror readings per pump
+ * id, `tank` = the HBX series (with outdoor_f), `curves` = the hbx_config_versions rows; all ascending.
+ *
+ * A poll is "losing" when ALL hold: this stage called at every poll of the last ONE_PUMP_CALL_S and no other mapped stage
+ * called in it; its pump engaged (heating or defrost) at the poll; another mapped pump online and idle at the poll (a
+ * faulted or running one is not idle capacity); the tank ≥ ONE_PUMP_BELOW_F under the curve in force then, at that poll's
+ * outdoor (never SensorLinx's tank_target_f — see evaluateStageNeverCalled); and the tank fell ≥ ONE_PUMP_FALL_F over the
+ * last ONE_PUMP_FALL_WINDOW_S. Trips when the newest ONE_PUMP_POLLS polls are all losing.
+ *
+ * `open` = this pump's episode is open now (PumpHealthWatch.isOpen). The opening terms are then no longer asked: the
+ * episode holds ("tripped") until the stage is no longer called, another mapped stage is called, or the tank is back
+ * within ONE_PUMP_BELOW_F of the curve. Otherwise a fall that merely slows (the tank bottoming out 25 °F down with the
+ * second pump still idle) would close it and chop one incident into several. `stopped` (#212) → not judged, and an open
+ * episode closes: the missing capacity is the owner's choice. Stale or gappy HBX polls, an unknown curve, no mirror
+ * reading at a poll, or a pump offline at one → unknown.
+ */
+export function evaluateOnePumpLosing(stage: string, pumpId: string, stageMap: Record<string, string>, readings: Record<string, PumpReading[]>,
+  tank: TankReading[], curves: CurveVersion[], stopped: StoppedPump[], now: number, open = false): Verdict {
+  const v = (state: VerdictState, reason: string, metrics: Record<string, number | null> = {}): Verdict => ({ kind: "one_pump_losing", pumpId, state, reason, metrics });
+  if (stopped.length) {
+    const who = stopped.map((s) => `${s.label} was switched off outside A2W at ${etClock(s.since)}`).join("; ");
+    return v("ok", `not judged: ${who}. That is a deliberate stop (#212), so the missing capacity is the owner's choice, not a fault`);
+  }
+  const idx = Number(stage) - 1;
+  const others = Object.entries(stageMap).filter(([s]) => s !== stage);
+  if (!others.length) return v("ok", "not judged: no other stage is mapped, so there is no second pump to add");
+  const fin = (x: number | null | undefined): x is number => typeof x === "number" && Number.isFinite(x);
+  const mapped = Object.keys(stageMap).map((s) => Number(s) - 1);
+  // a poll counts only with a tank, an outdoor and a relay state for EVERY mapped stage; one without leaves a gap → unknown
+  const slx = tank.filter((x) => fin(x.tank_f) && fin(x.outdoor_f) && x.stages_called != null && mapped.every((i) => typeof x.stages_called![i] === "boolean"));
+  const k = slx.length - 1;
+  if (k < 0 || now - slx[k].ts > PH.MAX_SLX_GAP_S) {
+    return v("unknown", k < 0 ? "not judged: no HBX readings (blind)" : `not judged: the newest HBX reading is ${Math.round((now - slx[k].ts) / 60)} min old (stale)`);
+  }
+  const T = (x: TankReading) => x.tank_f as number, O = (x: TankReading) => x.outdoor_f as number;
+  const called = (x: TankReading, i: number) => x.stages_called![i] === true;
+  /** the first other mapped stage called at a poll, or null */
+  const otherCalled = (x: TankReading): string | null => others.find(([s]) => called(x, Number(s) - 1))?.[0] ?? null;
+  const last = slx[k];
+  // two of the three closes need nothing but the newest poll: the call ended, or the second stage was added
+  if (!called(last, idx)) return v("ok", `stage ${stage} is not called`);
+  const second = otherCalled(last);
+  if (second) return v("ok", `stage ${second} is called too: the HBX has added the second pump`);
+
+  /** the curve in force at a poll (the newest version observed at or before it) at that poll's outdoor; null = not known */
+  const targetAt = (x: TankReading): number | null => {
+    let c: CurveVersion | null = null;
+    for (const cv of curves) { if (cv.ts <= x.ts) c = cv; else break; }
+    return c?.curve ? curveTargetF(c.curve, O(x)) : null;
+  };
+  /** when this stage's call alone began, as far back as the polls stay contiguous */
+  const aloneSince = (at: number): number => {
+    let i = at;
+    while (i > 0 && slx[i].ts - slx[i - 1].ts <= PH.MAX_SLX_GAP_S && called(slx[i - 1], idx) && !otherCalled(slx[i - 1])) i--;
+    return slx[i].ts;
+  };
+
+  if (open) {
+    // the third close: the tank is back within the band. Anything else holds the episode open
+    const target = targetAt(last);
+    if (target == null) return v("unknown", "not judged: the curve in force is not known at the newest HBX poll");
+    const below = target - T(last);
+    const m = { tank_f: r1(T(last)), target_f: r1(target), below_f: r1(below), outdoor_f: r1(O(last)), alone_min: Math.round((last.ts - aloneSince(k)) / 60) };
+    if (below < PH.ONE_PUMP_BELOW_F) {
+      return v("ok", `the tank is back within ${PH.ONE_PUMP_BELOW_F} °F of the curve in force (${r1(T(last))} °F against ${r1(target)} °F)`, m);
+    }
+    return v("tripped", `is still carrying stage ${stage} alone: the tank is ${r1(below)} °F below the curve in force ` +
+      `(${r1(T(last))} °F against ${r1(target)} °F) and no other stage is called`, m);
+  }
+
+  /** the polls from the newest one at least `s` (less the poll slack) before poll `at`, through `at`; null = they do not reach back that far, or have a gap */
+  const pollsOver = (at: number, s: number): TankReading[] | null => {
+    let b = at;
+    while (b >= 0 && slx[at].ts - slx[b].ts < s - PH.ONE_PUMP_POLL_SLACK_S) b--;
+    if (b < 0) return null;
+    for (let i = b + 1; i <= at; i++) if (slx[i].ts - slx[i - 1].ts > PH.MAX_SLX_GAP_S) return null;
+    return slx.slice(b, at + 1);
+  };
+  /** a pump's newest mirror reading at or before `t`, no older than the reading gap; null = none (blind) */
+  const pumpAt = (id: string, t: number): PumpReading | null => {
+    let p: PumpReading | null = null;
+    for (const r of readings[id] ?? []) { if (r.ts <= t) p = r; else break; }
+    return p && t - p.ts <= PH.MAX_READING_GAP_S ? p : null;
+  };
+  const callMin = PH.ONE_PUMP_CALL_S / 60, fallMin = PH.ONE_PUMP_FALL_WINDOW_S / 60;
+  /** one poll: is this pump carrying the call alone and losing at it? */
+  const judge = (at: number): Verdict => {
+    const x = slx[at];
+    const call = pollsOver(at, PH.ONE_PUMP_CALL_S), fall = pollsOver(at, PH.ONE_PUMP_FALL_WINDOW_S);
+    if (!call || !fall) return v("unknown", `not judged: the HBX readings do not cover the ${Math.max(callMin, fallMin)} min before ${etClock(x.ts)} (blind)`);
+    if (!call.every((y) => called(y, idx))) return v("ok", `stage ${stage} has been called for less than ${callMin} min`);
+    const also = call.find((y) => otherCalled(y) != null);
+    if (also) return v("ok", `stage ${otherCalled(also)} was called at ${etClock(also.ts)}: not one pump alone for ${callMin} min`);
+    const target = targetAt(x);
+    if (target == null) return v("unknown", `not judged: the curve in force is not known at ${etClock(x.ts)}`);
+    const below = target - T(x), fell = T(fall[0]) - T(x);
+    const m = { tank_f: r1(T(x)), target_f: r1(target), below_f: r1(below), fell_f: r1(fell), outdoor_f: r1(O(x)), alone_min: Math.round((x.ts - aloneSince(at)) / 60) };
+    if (below < PH.ONE_PUMP_BELOW_F) return v("ok", `the tank is within ${PH.ONE_PUMP_BELOW_F} °F of the curve in force (${r1(T(x))} °F against ${r1(target)} °F)`, m);
+    if (fell < PH.ONE_PUMP_FALL_F) {
+      return v("ok", `the tank is ${r1(below)} °F below the curve in force but ${fell >= 0 ? `fell only ${r1(fell)} °F` : `rose ${r1(-fell)} °F`} ` +
+        `in ${fallMin} min (one pump is holding or gaining)`, m);
+    }
+    const lead = pumpAt(pumpId, x.ts);
+    if (!lead || !lead.online) return v("unknown", `not judged: ${lead ? "its pump was offline" : "no mirror reading of its pump"} at ${etClock(x.ts)} (blind)`, m);
+    if (!heating(lead) && !defrosting(lead)) return v("ok", `stage ${stage} is called but its pump reports ${lead.state ?? "no state"}, not heating (stage_unserved's case)`, m);
+    // the capacity left out: a mapped pump that is online and idle. Faulted or running is not idle; offline or unread is blind
+    let idle: string | null = null, blind: string | null = null, busy: string | null = null;
+    for (const [s, id] of others) {
+      const r = pumpAt(id, x.ts);
+      if (!r || !r.online) blind ??= `${r ? `${id} (stage ${s}) was offline` : `no mirror reading of ${id} (stage ${s})`} at ${etClock(x.ts)}`;
+      else if (idleish(r)) idle ??= `${id} (stage ${s})`;
+      else busy ??= `${id} (stage ${s}) reports ${r.state ?? "no state"}`;
+    }
+    if (!idle) return blind ? v("unknown", `not judged: ${blind} (blind)`, m) : v("ok", `no idle pump to add: ${busy}`, m);
+    return v("tripped", `is carrying stage ${stage} alone and losing: called alone for ${m.alone_min} min with its pump engaged (${lead.state}), the tank fell ${r1(fell)} °F in ${fallMin} min ` +
+      `to ${r1(T(x))} °F, ${r1(below)} °F below the curve in force (${r1(target)} °F at ${r1(O(x))} °F outdoor), while ${idle} is online and idle: not faulted, ` +
+      `not switched off, and not called (the HBX adds the lag stage only after lagT of continuous call)`, m);
+  };
+  const latest = judge(k);
+  if (latest.state !== "tripped") return latest;
+  for (let n = 1; n < PH.ONE_PUMP_POLLS; n++) {
+    const w = k - n >= 0 ? judge(k - n) : null;
+    if (!w || w.state === "unknown") return v("unknown", `losing at ${etClock(last.ts)}, but the poll before it is unknown (${w?.reason ?? "no earlier poll"})`, latest.metrics);
+    if (w.state === "ok") {
+      return v("ok", `losing at ${etClock(last.ts)}, but not for ${PH.ONE_PUMP_POLLS} polls in a row yet (the poll before: ${w.reason})`, latest.metrics);
+    }
+  }
+  return v("tripped", `${latest.reason}. That held on ${PH.ONE_PUMP_POLLS} HBX polls in a row`, latest.metrics);
+}
+
+/**
+ * one_pump_losing for every stage in the STAGE_PUMP_MAP, one verdict per stage's pump in stage order: with HBX rotation
+ * either pump can be the one carrying the call. `isOpen` = whether that pump's episode is open (PumpHealthWatch.isOpen).
+ */
+export function onePumpLosingVerdicts(stageMap: Record<string, string>, readings: Record<string, PumpReading[]>, tank: TankReading[], curves: CurveVersion[],
+  stopped: StoppedPump[], now: number, isOpen: (pumpId: string) => boolean = () => false): Verdict[] {
+  return Object.entries(stageMap).map(([stage, pumpId]) => evaluateOnePumpLosing(stage, pumpId, stageMap, readings, tank, curves, stopped, now, isOpen(pumpId)));
+}
+
 // ── episodes ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 export interface HealthEvent { kind: "open" | "close"; check: CheckKind; pumpId: string; title: string; body: string }
 
@@ -428,6 +586,7 @@ const TITLES: Record<CheckKind, string> = {
   defrost_overlong: "stuck in defrost",
   called_tank_flat: "called and heating but the tank is flat",
   stage_never_called: "tank below target for 2 h but never called",
+  one_pump_losing: "heating alone and losing the tank while the other pump idles",
 };
 
 /** PUMP_HEALTH_LIVE env: comma-separated check kinds the owner has promoted to paging. Unknown names are reported. */

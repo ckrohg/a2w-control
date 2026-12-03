@@ -14,7 +14,7 @@
  * 2026-11-04: R02 three or more times on one pump in a local day → one email per pump per day) ride the same PageEdge.
  */
 import { RENOTIFY_MS, piUnreachablePageAfterS, type NotifyOpts, type Tier } from "./alertpolicy";
-import { DHW_INITIAL, FREEZE_INITIAL, evalDhwShortfall, evalFreezeRisk, type DhwState, type FreezeState } from "./housealarms";
+import { DHW_INITIAL, DHW_SHORTFALL_F, FREEZE_INITIAL, evalDhwShortfall, evalFreezeRisk, type DhwState, type FreezeState } from "./housealarms";
 import type { HubState } from "./hub";
 import { etDay, etDayStart } from "./pumphealth";
 import { calledStagesAllStopped } from "./stagewatch";
@@ -246,7 +246,7 @@ export class HousePages {
   }
 
   /** DHW-comfort shortfall (owner ask 2026-07-16, load-bearing now that autopilot holds a low buffer):
-   *  the buffer sits BELOW the DHW-ready floor for a SUSTAINED period — the HPs can't hold hot-water temp
+   *  the buffer sits below DHW_SHORTFALL_F (113 °F, well under the DHW-ready floor) for a SUSTAINED period — the HPs can't hold hot-water temp
    *  (a big draw, a genuine capacity shortfall, or a stuck-low autopilot target). This is the gap I8 does
    *  NOT cover: I8 verifies a daily HOT soak; this catches the opposite — the tank running too COLD to
    *  shower. Detection + high-priority page only (the HBX's own bkLag escalates to the element on a real
@@ -264,13 +264,15 @@ export class HousePages {
     // Oct 15 2026, HP2 E21: both fired for the same outage). Only a page someone HEARD covers it: if "no heat" failed on
     // every channel, this is another chance to reach them. Asked when the send runs, behind unservedCall's in the queue,
     // so a cycle that gets "no heat" through sends this as its record.
+    // The minutes are the streak of polls below DHW_SHORTFALL_F (housealarms.ts), not time below the DHW-ready floor: the
+    // text used to say "below the 120 °F floor for ~N min" for a count that only starts at 113 °F.
     this.dhw.holding((tier) => this.d.send(
       "⚠ DHW comfort shortfall — buffer running cold",
-      `Buffer ${tankF.toFixed(0)}°F, below the ${Math.round(this.d.dhwFloorF)}°F DHW-ready floor for ~${this.dhwState.streak * 5} min — the heat pumps aren't holding hot-water temp (big draw, capacity shortfall, or a stuck-low target). Showers may run lukewarm. If it persists: turn the SPAN breaker ON so the element can help, or raise the target on the Control page.`,
+      `Buffer ${tankF.toFixed(0)}°F, below ${DHW_SHORTFALL_F}°F for ~${this.dhwState.streak * 5} min (the DHW-ready floor is ${Math.round(this.d.dhwFloorF)}°F) — the heat pumps aren't holding hot-water temp (big draw, capacity shortfall, or a stuck-low target). Showers may run lukewarm. If it persists: turn the SPAN breaker ON so the element can help, or raise the target on the Control page.`,
       "high",
       { tier, key: "dhw-shortfall",
         action: "Turn the backup element breaker ON at the SPAN panel so it can help, or raise the tank target on the Control page.",
-        facts: [["Tank", `${f0(tankF)} for ${this.dhwState.streak * 5} min`], ["Hot-water floor", f0(this.d.dhwFloorF)]] },
+        facts: [["Tank", f0(tankF)], [`Below ${DHW_SHORTFALL_F} °F for`, `${this.dhwState.streak * 5} min`], ["Hot-water floor", f0(this.d.dhwFloorF)]] },
     ), () => (this.noHeat.heard ? "record" : "page"));
   }
 
