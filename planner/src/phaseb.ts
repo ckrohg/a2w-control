@@ -42,7 +42,8 @@
  * pump on the stage that is not leading, so it starts on its own thermostat only on a real dip). SHADOW records the
  * decision on /health.phase_b.lag_hold and sends the tracking value to every pump, exactly as before. LIVE sends the
  * hold value to the held pump, on the same 90-minute lease: a planner that dies lets the Pi revert it to baseline.
- * A release is the next cycle's ordinary tracking write; Phase B has no rate limit of its own, so the only wait is the
+ * A hold is also capped in time: the tank more than 3 °F under the curve for 20 min of one call releases it
+ * (stuck_under, laghold.ts). A release is the next cycle's ordinary tracking write; Phase B has no rate limit of its own, so the only wait is the
  * poll period and the Pi's per-pump write interval. A cycle that cannot run (no fresh HBX target, a failed poll) raises
  * a held pump back to the last tracking value (releaseLagHolds): unknown ⇒ track. liveHolds() tells the alarms and the
  * I1 cross-checks which pumps a hold is legitimately in force on.
@@ -235,6 +236,9 @@ export interface LagHoldSource {
   mode: Exclude<LagHoldMode, "off">;
   /** LAG_HOLD_DEPTH_F */
   depthF: number;
+  /** LAG_HOLD_STUCK_UNDER_F / LAG_HOLD_STUCK_UNDER_MIN: the stuck-under release; absent = laghold.ts's defaults (3 °F, 20 min) */
+  stuckUnderF?: number;
+  stuckUnderMin?: number;
   /** this poll's signals: the HBX polls, the hub's live pump states, the stage map, one_pump_losing, the hot-water draw */
   signals(): Promise<LagHoldSignals>;
 }
@@ -381,7 +385,8 @@ export class PhaseB {
     if (excursion) return trackAll(this.pumpIds, trackC, `released: ${excursion}`, targetF);
     try {
       const s = await src.signals();
-      return decideLagHold({ ...s, nowS: Date.now() / 1000, targetF, trackC, excursion, depthF: src.depthF }, this.pumpIds);
+      return decideLagHold({ ...s, nowS: Date.now() / 1000, targetF, trackC, excursion, depthF: src.depthF,
+        stuckUnderF: src.stuckUnderF, stuckUnderMin: src.stuckUnderMin }, this.pumpIds);
     } catch (e) {
       return trackAll(this.pumpIds, trackC, `the lag-hold signals could not be read: ${(e as Error).message} (unknown ⇒ track)`, targetF);
     }
@@ -417,6 +422,9 @@ export class PhaseB {
     return {
       mode: src.mode,
       depth_f: src.depthF, restart_diff_f: LH.RESTART_DIFF_F, deep_deficit_f: LH.DEEP_DEFICIT_F, deep_polls: LH.DEEP_POLLS, min_c: LH.MIN_C,
+      // the stuck-under release (more than stuck_under_f under the curve in force for stuck_under_min of one call), and
+      // the minutes of HBX polls each decision reads (how long both relays may be closed with the lead still known)
+      stuck_under_f: src.stuckUnderF ?? LH.STUCK_UNDER_F, stuck_under_min: src.stuckUnderMin ?? LH.STUCK_UNDER_MIN, poll_window_min: LH.POLL_WINDOW_MIN,
       at: last ? new Date(last.atMs).toISOString() : null,
       lead: last?.d.lead ?? null,
       target_f: last?.d.target_f ?? null, track_c: last?.d.track_c ?? null, hold_c: last?.d.hold_c ?? null,

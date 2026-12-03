@@ -4,7 +4,7 @@
  * /health.phase_b.lag_hold carries the would-be hold per pump; LIVE sends the hold value to the held pump and the
  * tracking value to the lead, on the same lease; every release is the next cycle's tracking write (lead fault, an owner
  * boost active or arming, an identification probe, a pre-boost or sanitize block in force, stale or unreadable
- * signals); a cycle that cannot run (no fresh HBX target, a failed poll) raises a held pump back to the last tracking
+ * signals, the deep deficit, stuck_under with its two knobs on /health); a cycle that cannot run (no fresh HBX target, a failed poll) raises a held pump back to the last tracking
  * value; liveHolds() — what the stage watch, the backup gate and I1 excuse — lists a pump only while its hold was
  * acked, is still decided and is fresh, and never in shadow, dry-run or without the writer lease.
  * Run with: npx tsx planner/src/phaseb-laghold.test.ts
@@ -31,7 +31,7 @@ function signals(over: Partial<LagHoldSignals> = {}, ageS = 5): LagHoldSignals {
   };
 }
 
-function harness(mode: "shadow" | "live" | null, dryRun = false) {
+function harness(mode: "shadow" | "live" | null, dryRun = false, knobs: { stuckUnderF?: number; stuckUnderMin?: number } = {}) {
   const sends: { pump: string; c: number; lease: number; source: string }[] = [];
   const logs: { pumpId: string; mode: string; valueC: number | null; result: string }[] = [];
   const st = {
@@ -54,7 +54,7 @@ function harness(mode: "shadow" | "live" | null, dryRun = false) {
     getState: async () => ({ pi_connected: true, ts: Date.now() / 1000, pumps: [] }),
   } as any;
   const pb = new PhaseB(store, hub, ["pump1", "pump2"], dryRun, (async () => true) as any, false, async () => st.canWrite,
-    mode ? { mode, depthF: 8, signals: async () => { st.signalReads++; return st.signals(); } } : null);
+    mode ? { mode, depthF: 8, ...knobs, signals: async () => { st.signalReads++; return st.signals(); } } : null);
   /** one cycle; returns what it sent, as [pump, °C] */
   const cycle = async (): Promise<[string, number][]> => { const n = sends.length; await pb.runOnce(); return sends.slice(n).map((s) => [s.pump, s.c]); };
   const status = () => pb.lagHoldStatus() as Record<string, any>;
@@ -76,6 +76,7 @@ const BOTH_TRACK: [string, number][] = [["pump1", TRACK], ["pump2", TRACK]];
     // the would-be hold is on /health.phase_b.lag_hold
     const s = sh.status();
     assert.equal(s.mode, "shadow"); assert.equal(s.depth_f, 8); assert.equal(s.restart_diff_f, 9); assert.equal(s.deep_deficit_f, 12);
+    assert.deepEqual([s.stuck_under_f, s.stuck_under_min, s.poll_window_min], [3, 20, 180], "the stuck-under release and the poll window, at laghold.ts's defaults");
     assert.deepEqual(s.lead, { stage: "2", pump: "pump2" });
     assert.equal(s.target_f, 119.9); assert.equal(s.track_c, TRACK); assert.equal(s.hold_c, HOLD); assert.equal(s.release, null);
     assert.equal(s.pumps.pump1.decision, "hold"); assert.equal(s.pumps.pump1.would_send_c, HOLD);
@@ -192,6 +193,31 @@ const BOTH_TRACK: [string, number][] = [["pump1", TRACK], ["pump2", TRACK]];
     // …and one poll of it is not a release
     h.st.signals = () => { const s = signals(); return { ...s, polls: s.polls.map((p, k) => (k === s.polls.length - 1 ? { ...p, tank_f: 107 } : p)) }; };
     await held();
+    // stuck under: 4.9 °F under the curve at every poll of the call's 20 min — never deep, never the pump's own start
+    const sat = (tankF: number, lastMin = 20) => () => { const s = signals(); const n = s.polls.length; return { ...s, polls: s.polls.map((p, k) => (k >= n - 1 - lastMin / 5 ? { ...p, tank_f: tankF } : p)) }; };
+    h.st.signals = sat(115);
+    await released(TRACK, /^released: stuck_under — the tank has been more than 3 °F under the curve in force for 20 min of this call \(115 °F against 119\.9 °F\)$/);
+    assert.equal(h.status().pumps.pump1.reason, h.status().release);
+    // … 15 min of it is not, and the hold says how far the clock has run
+    h.st.signals = sat(115, 15);
+    await held();
+    assert.match(h.status().pumps.pump1.reason, / The tank has been more than 3 °F under the curve for 15 of the 20 min that release the hold\.$/);
+    h.st.signals = () => signals();
+
+    // the two knobs reach the decision and /health (index.ts hands them over from LAG_HOLD_STUCK_UNDER_F / _MIN)
+    const tuned = harness("live", false, { stuckUnderF: 6, stuckUnderMin: 15 });
+    tuned.st.signals = sat(115);
+    assert.deepEqual(await tuned.cycle(), [["pump1", HOLD], ["pump2", TRACK]], "4.9 °F under is not more than 6");
+    assert.deepEqual([tuned.status().stuck_under_f, tuned.status().stuck_under_min], [6, 15]);
+    tuned.st.signals = sat(113.5, 15);
+    assert.deepEqual(await tuned.cycle(), BOTH_TRACK);
+    assert.match(tuned.status().release, /^released: stuck_under — the tank has been more than 6 °F under the curve in force for 15 min of this call/);
+    // shadow records the same release and sends what it always sends
+    const sh = harness("shadow");
+    sh.st.signals = sat(115);
+    assert.deepEqual(await sh.cycle(), BOTH_TRACK);
+    assert.match(sh.status().release, /^released: stuck_under — /);
+    assert.deepEqual([sh.status().pumps.pump1.decision, sh.status().pumps.pump1.would_send_c, sh.status().pumps.pump1.sent_c], ["track", TRACK, TRACK]);
 
     // pure: the block in force decides, by flag or by reason; a plain hour and an empty plan are not excursions
     const now = Date.now();

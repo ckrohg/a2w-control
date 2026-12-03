@@ -5,9 +5,12 @@
  *
  * Every slx_readings row is one planner poll, in index.ts's order: the stage watch is stepped on the REAL relays and
  * the mirror's pump states (as backup-gate-replay.ts does), decideLagHold then decides on the last pollWindowMin of
- * polls (45 in index.ts lagHoldSignals), and one_pump_losing (pumphealth.ts evaluateOnePumpLosing, with the planner's
- * own PumpHealthWatch) is judged after it on the replay's relays, so a decision reads the previous poll's verdict.
- * The planner's clock and the Pi's are taken as one, as backup-gate-replay.ts takes them.
+ * polls (laghold.ts LH.POLL_WINDOW_MIN, 180, which is what index.ts lagHoldSignals reads), and one_pump_losing
+ * (pumphealth.ts evaluateOnePumpLosing, with the planner's own PumpHealthWatch) is judged after it on the replay's
+ * relays, so a decision reads the previous poll's verdict. The planner's clock and the Pi's are taken as one, as
+ * backup-gate-replay.ts takes them. Every release is decideLagHold's own, stuck_under included (the tank more than
+ * stuckUnderF under target for stuckUnderMin of one call): the replay hands it the same two knobs the planner parses,
+ * and it runs on reality's tank and the replay's relays like the other rules.
  *
  * What is REAL at each poll: the tank, the target, the outdoor, the lead pump's state (mirror reading within 150 s,
  * else blind), the lead stage's episodes, and whether an excursion was in force (handed in by the CLI).
@@ -65,6 +68,9 @@ export interface ReplayOpts {
   lagTMin: number;
   /** LAG_HOLD_DEPTH_F */
   depthF: number;
+  /** LAG_HOLD_STUCK_UNDER_F / LAG_HOLD_STUCK_UNDER_MIN: the stuck_under release (laghold.ts: 3 °F, 20 min) */
+  stuckUnderF: number;
+  stuckUnderMin: number;
   /** STAGE_PUMP_MAP: exactly two stages */
   stageMap: Record<string, string>;
   /** "slx" = slx_readings.tank_target_f (backup-gate-replay.ts); "curve" = the curve in force at the poll's outdoor (phaseb.ts curveNowF) */
@@ -76,15 +82,16 @@ export interface ReplayOpts {
   /** how many minutes of HBX polls decideLagHold is handed; index.ts lagHoldSignals reads POLL_WINDOW_MIN */
   pollWindowMin: number;
 }
-/** index.ts lagHoldSignals: store.tankWindow(now − 45 min) */
-export const POLL_WINDOW_MIN = 45;
+/** index.ts lagHoldSignals: store.tankWindow(now − LH.POLL_WINDOW_MIN) — the planner's own constant, so the two cannot drift */
+export const POLL_WINDOW_MIN: number = LH.POLL_WINDOW_MIN;
 
-export type Rule = "deep_deficit" | "one_pump_losing" | "excursion" | "lead_fault" | "unknown" | "lead_unknown" | "lead_idle" | "nothing_to_hold" | "other";
+export type Rule = "deep_deficit" | "stuck_under" | "one_pump_losing" | "excursion" | "lead_fault" | "unknown" | "lead_unknown" | "lead_idle" | "nothing_to_hold" | "other";
 export type Cause = Rule | "self_start";
-export const RULES: readonly Rule[] = ["deep_deficit", "one_pump_losing", "excursion", "lead_fault", "unknown", "lead_unknown", "lead_idle", "nothing_to_hold", "other"];
+export const RULES: readonly Rule[] = ["deep_deficit", "stuck_under", "one_pump_losing", "excursion", "lead_fault", "unknown", "lead_unknown", "lead_idle", "nothing_to_hold", "other"];
 export const RULE_LABEL: Record<Cause, string> = {
   self_start: "self-start (tank under hold − 9 °F)",
   deep_deficit: `deep deficit (≥ ${LH.DEEP_DEFICIT_F} °F, ${LH.DEEP_POLLS} polls)`,
+  stuck_under: "stuck under target (stuck_under)",
   one_pump_losing: "one_pump_losing",
   excursion: "excursion / boost",
   lead_fault: "lead fault / offline / stage episode",
@@ -95,7 +102,7 @@ export const RULE_LABEL: Record<Cause, string> = {
   other: "other",
 };
 const SHORT: Record<Cause, string> = {
-  self_start: "self-start", deep_deficit: "deep deficit", one_pump_losing: "one_pump_losing", excursion: "excursion", lead_fault: "lead fault",
+  self_start: "self-start", deep_deficit: "deep deficit", stuck_under: "stuck under", one_pump_losing: "one_pump_losing", excursion: "excursion", lead_fault: "lead fault",
   unknown: "unknown data", lead_unknown: "lead not known", lead_idle: "lead idle", nothing_to_hold: "nothing to hold", other: "other",
 };
 
@@ -112,6 +119,7 @@ export function ruleOf(reason: string, excursion: string | null): Rule {
   if (/which one leads is not known/.test(reason)) return "lead_unknown";
   if (/unknown ⇒ track/.test(reason)) return "unknown";
   if (/^released: the tank has been at least/.test(reason)) return "deep_deficit";
+  if (/^released: stuck_under /.test(reason)) return "stuck_under";
   if (/^released: the lead pump/.test(reason)) return "lead_fault";
   if (/called but not engaged/.test(reason)) return "lead_idle";
   if (/^nothing to hold/.test(reason)) return "nothing_to_hold";
@@ -267,7 +275,7 @@ export function replay(d: ReplayData, o: ReplayOpts): ReplayResult {
     lastTrackC = trackC;
     const dec = decideLagHold({
       stageMap: o.stageMap, polls: slice(sim, r.ts - o.pollWindowMin * 60, r.ts), pumps: lhPumps, pumpsBlind: lhPumps ? null : `no mirror reading within ${BLIND_S} s`,
-      losing, dhwDraw: null, nowS: r.ts, targetF: target, trackC, excursion, depthF: o.depthF,
+      losing, dhwDraw: null, nowS: r.ts, targetF: target, trackC, excursion, depthF: o.depthF, stuckUnderF: o.stuckUnderF, stuckUnderMin: o.stuckUnderMin,
     }, ids);
 
     let decision: PollOut["decision"] = null, rule: Rule | null = null, selfStart = false, startBelowF: number | null = null, reason = "";
@@ -339,9 +347,10 @@ function replayed(e: Episode): string {
 }
 
 /** Why the replayed second pump came late (or never): the hold it sat under and what the tank did against it. */
-export function whyLate(e: Episode): string {
+export function whyLate(e: Episode, s: { stuckUnderF: number; stuckUnderMin: number } = { stuckUnderF: LH.STUCK_UNDER_F, stuckUnderMin: LH.STUCK_UNDER_MIN }): string {
   const h = e.lastHold;
-  const hold = h ? `held at ${h.holdC} °C (starts on its own under ${f1(h.startBelowF)} °F, ${f1(h.targetF - h.startBelowF)} °F under target; released at ${LH.DEEP_DEFICIT_F} °F under on ${LH.DEEP_POLLS} polls)` : "no hold recorded";
+  const hold = h ? `held at ${h.holdC} °C (starts on its own under ${f1(h.startBelowF)} °F, ${f1(h.targetF - h.startBelowF)} °F under target; released at ${LH.DEEP_DEFICIT_F} °F under on ${LH.DEEP_POLLS} polls, ` +
+    `or after ${s.stuckUnderMin} min more than ${s.stuckUnderF} °F under)` : "no hold recorded";
   const low = `tank low ${f1(e.minTankF)} °F, ${f1(e.maxUnderF)} °F under`;
   if (e.runTs == null) return `${hold}; ${low}: it never got there, so the second pump stayed off for the whole call`;
   return `${hold} for ${mins(e, e.runTs)! - mins(e, e.lagCalledTs)!} min after its call; then ${e.runReason}`;
@@ -369,7 +378,7 @@ function lagText(p: PollOut, runningSince: number | null): string {
   return `${p.lagCalled ? "NOT HELD" : "tracks, stage not called yet"} [${SHORT[p.rule as Rule]}] ${p.reason}`;
 }
 
-export interface ReportOpts { lagTMin: number; depthF: number; target: "slx" | "curve"; stageMap: Record<string, string>; pollWindowMin: number; focusFromS: number; focusToS: number; notes?: string[] }
+export interface ReportOpts { lagTMin: number; depthF: number; stuckUnderF: number; stuckUnderMin: number; target: "slx" | "curve"; stageMap: Record<string, string>; pollWindowMin: number; focusFromS: number; focusToS: number; notes?: string[] }
 
 export function report(res: ReplayResult, o: ReportOpts): string[] {
   const L: string[] = [];
@@ -377,7 +386,7 @@ export function report(res: ReplayResult, o: ReportOpts): string[] {
   const mapped = Object.keys(o.stageMap);
   const callPolls = res.polls.filter((p) => p.episode != null).length;
   L.push(`LAG HOLD replay — ${et(res.fromS)} → ${et(res.toS)} ET, ${res.slxPolls} HBX polls (${callPolls} in a call), ${eps.length} call episodes`);
-  L.push(`hypothetical HBX lagT ${o.lagTMin} min · hold depth ${o.depthF} °F · ${o.pollWindowMin} min of polls per decision · target = ${o.target === "slx" ? "slx_readings.tank_target_f (as backup-gate-replay.ts)" : "the curve in force at the poll's outdoor (phaseb.ts curveNowF)"}`);
+  L.push(`hypothetical HBX lagT ${o.lagTMin} min · hold depth ${o.depthF} °F · stuck_under: more than ${o.stuckUnderF} °F under for ${o.stuckUnderMin} min · ${o.pollWindowMin} min of polls per decision · target = ${o.target === "slx" ? "slx_readings.tank_target_f (as backup-gate-replay.ts)" : "the curve in force at the poll's outdoor (phaseb.ts curveNowF)"}`);
   {
     // the stale-report trap (CLAUDE.md): SensorLinx's tank_target_f can sit on an old target; show how far the two are apart
     const both = res.polls.filter((p) => p.episode != null && p.targetSlx != null && p.targetCurve != null);
@@ -413,7 +422,8 @@ export function report(res: ReplayResult, o: ReportOpts): string[] {
     L.push(`      ${padE(RULE_LABEL[c], 40)}${pad(by(c).length, 12)}${pad(any, 14)}`);
   }
   L.push(`    ("at any poll" follows reality's tank after the replayed pump had already started: an upper bound, see OPEN LOOP.`);
-  L.push(`     The deep-deficit release is second by design: a held pump's own start sits ${LH.DEEP_DEFICIT_F - o.depthF} °F or more above it.)`);
+  L.push(`     The deep-deficit release is second by design: a held pump's own start sits ${LH.DEEP_DEFICIT_F - o.depthF} °F or more above it. stuck_under is the`);
+  L.push(`     time cap between the two: the tank more than ${o.stuckUnderF} °F under target at every poll of ${o.stuckUnderMin} min of one call releases the hold.)`);
   const leadLost = called.filter((e) => e.seen.includes("lead_unknown")).length;
   if (leadLost) {
     L.push(`    "which stage leads" is lost in ${leadLost} episodes: decideLagHold finds the lead in the last poll with ONE stage called, and it is`);
@@ -456,7 +466,7 @@ export function report(res: ReplayResult, o: ReportOpts): string[] {
   for (const { e, score } of late) {
     L.push(`  ${et(e.startTs)}  +${Math.round(score)} min (under target ${Math.round(e.underMin)} of ${mins(e, e.endTs)} min, ≥ ${LIST_BELOW_F} °F under for ${Math.round(e.deepMin)}); out ${f1(e.outdoorF)} °F; ` +
       `real 2nd stage ${e.real2Ts == null ? "never" : `min ${mins(e, e.real2Ts)}`}; replay: ${replayed(e)}`);
-    L.push(`      why: ${whyLate(e)}`);
+    L.push(`      why: ${whyLate(e, o)}`);
   }
   return L;
 }
