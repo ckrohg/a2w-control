@@ -83,7 +83,8 @@ carries — or idles uncalled. On Oct 16 00:30–00:54 ET the HBX called stage 2
 rotation ON waits `lagT` (180 min) before adding the lag stage. Now, every poll, for each called
 stage:
 - **stage_unserved** — its mapped pump is not `heating` after a **10-min** start grace of called
-  time. The clock is **suspended while that pump defrosts** and never runs on unverifiable hub
+  time. The clock is **suspended while that pump defrosts**, and while a live lag hold is in force
+  on it (§Lag hold), and never runs on unverifiable hub
   state (#167: hub unreachable, Pi disconnected, stale frame). Pages **high** (emails), naming the
   unit, its state, any fault code, and the other stage/unit ("HP1 is not called — the HBX waits up
   to lagT (180 min)…").
@@ -162,6 +163,111 @@ with its twin's learned ratio (the twins sit ~16 % apart). One digest email goes
 
 SQL proof on a local Postgres: `LOCAL_DATABASE_URL=postgres://localhost:5432/a2w_pumphealth npx tsx ../scripts/pump-health-local-check.ts`.
 Re-measure the tank check on a local restore: `LOCAL_DATABASE_URL=postgres://localhost:5432/a2w_local npx tsx ../scripts/pump-health-tank-measure.ts 97`.
+
+## Lag hold — the second pump only on a real dip (SHADOW; `laghold.ts`)
+
+Owner design, 2026-12-03. The goal: never a cold tank or a cold shower from waiting on the second heat pump (the
+`one_pump_losing` night above), and no second-pump run on a small dip. It has two halves:
+
+- **The HBX calls the lag stage early**: `lagT` ≈ 10 min instead of 60. That is a setting on the HBX, changed by the
+  owner. Nothing in this code writes it.
+- **A2W holds the lag pump's own setpoint lower.** Once called, that pump starts on its own thermostat only when its
+  return has fallen about `LAG_HOLD_DEPTH_F` under the curve in force. This is the part built here, in SHADOW.
+
+Every failure adds heat. If the planner, the hub or the cloud dies, the held pump's 90-minute lease lapses and the Pi
+reverts it to the 52 °C baseline. If the Pi dies, the held pump still starts on its own thermostat. Anything the
+planner cannot read means `track`.
+
+Measured on 2026-12-03 ET (31 °F outdoor, a baseboard zone as load): the HBX honoured `lagT` 5 to the minute and called
+the backup in the same instant (its breaker is OPEN, so nothing happened); a held pump at 49 °C started on its own
+within about a minute of being called, with its return at 108 °F, so a pump starts when return < setpoint − the reg
+2010 differential (about 5 °C ≈ 9 °F); an idle, uncalled pump's inlet reads cold (about 50 °F, no flow) and jumps to
+loop temperature once called; the lead pump reached full power about 4 min after its call; and the tank sensor fell
+125 → 112 °F in about 3 min as a cold zone's water returned, then held. That last one is why no release reads a single
+poll.
+
+**The decision**, every Phase B cycle, per pump: `track` (the normal Phase B setpoint) or `hold`.
+
+- **Lead** = the one mapped stage called at the newest HBX poll. With both called, the stage that was called alone
+  most recently in the same unbroken call (HBX rotation lets either stage lead). Not known → `track`.
+- **Hold** only the pump on a stage that is not the lead, and only while the lead pump is online, not faulted, not
+  switched off by a person (#212), has no stage episode open, and is engaged (heating or defrost).
+- **Hold setpoint** = the curve in force's output at the live outdoor − `LAG_HOLD_DEPTH_F` + 9 °F, rounded **up** to
+  whole °C, never below 45 °C (Phase B's floor) and never above the tracking setpoint. Rounded up, the held pump starts
+  at a dip no deeper than the depth. Example: 119.9 °F in force → 120.9 °F → 50 °C, against 52 °C tracking; the held
+  pump starts below about 113 °F, 6.9 °F under the curve. A hold that is not below tracking is no hold: the pump tracks.
+- **Release** (→ `track`) at once when:
+  - `one_pump_losing` is tripped or open for the lead pump;
+  - the lead pump faults, goes offline, is switched off by a person, gets a stage episode, or stops being engaged;
+  - the tank is ≥ 12 °F under the curve in force on **two consecutive** HBX polls (one poll is a dip, not a trend);
+  - an owner boost is active or arming (#231), an identification probe is being led, or the plan block in force is an
+    excursion (DHW pre-boost, sanitize soak, bank, storm). These are the terms Phase B leads upward;
+  - anything is stale or unknown: the newest HBX reading older than 7.5 min, relays or tank missing, the lead not
+    known, the curve unknown, the hub's pump states unverifiable (#167), the plan or boost state unreadable.
+
+| threshold | value | |
+|---|---|---|
+| `LAG_HOLD_DEPTH_F` | 8 °F (env, 4–11) | how deep a dip under the curve in force one pump handles alone |
+| restart differential | 9 °F | reg 2010 (about 5 °C), measured 2026-12-03; a constant in `laghold.ts` |
+| deep deficit | 12 °F on 2 polls | release; the depth may not reach it, so the pump's own start always comes first |
+| HBX freshness | 450 s | an older reading, or a longer gap between polls, is unknown |
+| hold floor | 45 °C | Phase B never sends below it |
+
+**Modes** (`LAG_HOLD`, default `shadow`):
+
+- `shadow`: decides, logs each change (`[lag-hold][shadow] pump1: would hold at 50 °C — …`) and reports
+  `/health.phase_b.lag_hold`. Every pump is sent the normal tracking value, with the same lease, result strings and
+  `phase_b_log` rows as with the lag hold off.
+- `live`: the held pump is sent the hold value, on the same 90-minute lease. Promotion is the owner's call.
+- `off`: nothing is decided.
+
+`/health.phase_b.lag_hold` = `{mode, depth_f, restart_diff_f, deep_deficit_f, deep_polls, min_c, at, lead, target_f,
+track_c, hold_c, release, pumps: {<id>: {decision, reason, would_send_c, sent_c}}, holding, changes_24h,
+config_errors}`. `release` says why nothing is held (null while a hold is decided). `would_send_c` is what live would
+send and `sent_c` what this cycle did send, so in shadow the two differ exactly on a would-be hold. `holding` lists the
+pumps a live hold is in force on. `changes_24h` counts decision changes (in memory, reset by a redeploy): in live each
+one is a real setpoint write on the lag pump, so read it before promoting.
+
+**What live changes besides the send** (built now; in force only in live, because only then is a pump ever held). A
+hold is "in force" for a pump while this process's last Phase B cycle decided `hold`, the Pi acked that value, and the
+cycle is no more than 12 min old.
+
+- **`stage_unserved`** (`stagewatch.ts`): a called pump under a hold in force is waiting by design. Its clock is
+  suspended, as in defrost: it neither runs nor resets, and an episode already open stays open. After the release the
+  pump is judged as usual (10 min of called-not-heating pages). `fault_called` is unchanged, and a faulted or offline
+  pump is never excused. `/health.unserved.stages.<n>.lag_hold` shows it.
+- **Backup gate** (`backupgate.ts`): a held pump is not "failed" for being called and not heating. Offline or `fault`
+  still is. It counts as available and not running, so the floor rule does not run while capacity is held back; the
+  12 °F release comes first.
+- **I1** (`index.ts` checkI1, `writes.ts` setTarget / setCurve): with a hold in force the rule is "the lead / tracking
+  pump covers target + margin" instead of "every online pump covers it". If no pump that is not held covers, nobody is
+  excused. With no hold in force the rule is unchanged. The armed-boost and identification coverage checks keep the
+  every-pump rule: a boost or a probe releases the hold first.
+
+**Timing, as built:**
+
+- A release is the next Phase B cycle's ordinary tracking write. Phase B has no rate limit of its own, so the wait is
+  the poll period (`POLL_SECONDS`, 300 s) plus whatever the Pi enforces: `guardrails.min_write_interval_s` per pump
+  (60 s in the repo's `config.yaml`; the live value is in the Pi's own config). At one write per pump per poll that
+  limit cannot delay a release unless it is set longer than the poll period.
+- `one_pump_losing` is judged after the poll, so its release lands on the Phase B cycle after the episode opens.
+- A cycle that cannot run (no fresh HBX target, or the poll itself failed) raises a held pump back to the last tracking
+  value at once (`releaseLagHolds`). Without the writer lease, or in dry-run (the dashboard's Off switch), nothing is
+  sent: the lease then reverts the pump to baseline within its remaining minutes.
+- The holds live in memory. After a redeploy the first cycle re-decides and re-sends; until then the I1 monitor can
+  log one record-tier violation for a pump the old process was holding.
+
+**Owner steps, none of them done by this code:**
+
+1. Let the shadow record run, then read `/health.phase_b.lag_hold` and the `[lag-hold][shadow]` log lines: how often
+   it would hold, for how long, and `changes_24h`.
+2. Set the HBX `lagT` to about 10. `scripts/drift-check.sh` [9] is the check on the live value, and the owner's rule
+   for it is that any `lagT` ≤ 45 passes (180, the Oct 16 value, never does). When this was written the copy of the
+   script on this branch still declared exactly 60, so confirm [9] carries the ≤ 45 rule before changing the HBX.
+   The element stays gated by its SPAN breaker either way: with a short `lagT` the HBX calls the backup early too.
+3. Set `LAG_HOLD=live` on the Railway service. That redeploys the planner: one at a time, through
+   `scripts/deploy-gate.sh` (root `CLAUDE.md`). `LAG_HOLD=off` (or `shadow`) is the rollback; a held pump then gets
+   the tracking value on the next cycle.
 
 ## Pi link — `/health.pi` (#165)
 
@@ -381,6 +487,8 @@ heartbeats every poll (§Phase B).
 | `PHASE_B_DRY_RUN` | off | `1` seeds the loop as compute-and-log, send nothing. Seed only: the dashboard Off/Armed switch owns `controller_flags.phaseb_dry_run` afterwards — and that switch is shared with the auto-pilot (Off sets `autopilot_dry_run` too). Also decides what `/health.phase_b.mode` reports, regardless of the switch. |
 | `PHASE_B_PUMPS` | `pump1,pump2` | Hub pump ids that are tracked. |
 | `PHASE_B_CAP_C` | `75` | Planner-side setpoint cap in °C (the bridge config clamp, not the reg-2027 factory 55; the Pi's live bounds stay authoritative). The floor, 45 °C, is a constant. |
+| `LAG_HOLD` | `shadow` | `off` \| `shadow` (decides and reports `/health.phase_b.lag_hold`; sends the normal value) \| `live` (sends the hold value to the lag pump). An unknown value is `shadow`. Promotion is the owner's call — see §Lag hold. |
+| `LAG_HOLD_DEPTH_F` | `8` | How far under the curve in force the held pump starts on its own (4–11 °F). |
 
 ### Auto-pilot, plan and hygiene
 
@@ -616,7 +724,11 @@ snapshot). Two sustained conditions also page the owner (`owneralerts.ts`, owner
 "Heat-pump safety net is off" after > 30 min of accepted writes with no lease armed, and "A2W
 can't control the heat pumps" after 7 failed cycles in a row, not counting a person's choice or
 an unreachable Pi. Every attempt is logged in `phase_b_log`; `/health.phase_b` = `{mode, pumps,
-lastRunAt, lastResults, fail_streak, lead, owner_alerts}`.
+lastRunAt, lastResults, fail_streak, lead, owner_alerts, lag_hold}`.
+
+The value is per pump: with `LAG_HOLD=live` the pump on the stage that is not leading is sent a lower
+hold setpoint instead (§Lag hold). In `shadow`, the default, the would-be hold is only reported at
+`/health.phase_b.lag_hold` and both pumps get the value from step 3.
 
 | Env | Default | Meaning |
 |---|---|---|

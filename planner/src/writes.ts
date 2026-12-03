@@ -20,6 +20,10 @@
  * obstacle: Phase B leads the setpoints up to it for at most 20 min, and the poll loop writes it — every guard
  * re-run — once the hub shows them covering it. A dashboard boost refused only by the rate limit is armed the same
  * way (owner, 2026-11-02): it waits, and the poll loop writes it once the 15-min window has passed — never inside it.
+ * Lag hold (laghold.ts, LIVE only): while Phase B is holding the lag pump's setpoint lower on purpose, both I1
+ * cross-checks ask that the lead / tracking pump covers target + margin, not every pump (i1Uncovered; setLagHolds).
+ * With no hold in force — always, in shadow — they are the every-online-pump rule, unchanged. A boost or an excursion
+ * releases the hold before it is written, so the armed-boost coverage check below keeps the every-pump rule.
  */
 
 import { SensorLinxClient } from "./sensorlinx";
@@ -29,6 +33,7 @@ import { HubClient, type HubState } from "./hub";
 import { bandFor, DEFAULT_OPTS } from "./shadow";
 import { extractConfig, diffConfig, patchEcho } from "./drift";
 import { curveAlreadyInForce, curveOutputF, curveWriteGuard, type ShapedCurve } from "./curve";
+import { i1Uncovered } from "./laghold";
 
 const WRITE_MIN_INTERVAL_MS = 15 * 60 * 1000;
 /**
@@ -397,6 +402,15 @@ export class HbxWriter {
     this.boostLead = lead;
   }
 
+  /**
+   * Lag hold (laghold.ts): the pump ids a LIVE hold is in force on right now (phaseb.ts liveHolds), wired by index.ts.
+   * null, or an empty set — always, in shadow — leaves both I1 cross-checks on the every-online-pump rule.
+   */
+  private lagHolds: (() => ReadonlySet<string>) | null = null;
+  setLagHolds(held: (() => ReadonlySet<string>) | null): void {
+    this.lagHolds = held;
+  }
+
   /** #231: drop the pending boost (if any) and release its Phase B lead. */
   private clearPendingBoost(detail: string, outcome: "landed" | "expired" | "refused" | "replaced" = "replaced"): void {
     const p = this.pendingBoost;
@@ -476,14 +490,14 @@ export class HbxWriter {
     }
 
     // I1 cross-check: every online pump must clear target + margin, or this write
-    // manufactures the calls-forever deadlock.
+    // manufactures the calls-forever deadlock. With a live lag hold in force the lead / tracking pump must
+    // (i1Uncovered): it is the one that lifts the tank to the target and ends the call.
     if (this.hub) {
       try {
         const state = await this.hub.getState();
         await this.rejectUnlessPiLive(state, reject);
         const required = targetF + DEFAULT_OPTS.i1MarginF;
-        const offenders = state.pumps
-          .filter((p) => p.online && p.setpoint_c != null && cToF(p.setpoint_c) < required)
+        const offenders = i1Uncovered(state.pumps, required, this.lagHolds?.())
           .map((p) => `${p.id} at ${cToF(p.setpoint_c as number).toFixed(1)}°F < ${required}°F`);
         if (offenders.length) {
           // #231: a dashboard boost whose ONLY obstacle is the setpoints is armed (boost() records it, Phase B leads
@@ -585,8 +599,7 @@ export class HbxWriter {
         const state = await this.hub.getState();
         await this.rejectUnlessPiLive(state, reject);
         const required = outputNow + DEFAULT_OPTS.i1MarginF;
-        const offenders = state.pumps
-          .filter((p) => p.online && p.setpoint_c != null && cToF(p.setpoint_c) < required)
+        const offenders = i1Uncovered(state.pumps, required, this.lagHolds?.()) // lead-covers while a live lag hold is in force
           .map((p) => `${p.id} at ${cToF(p.setpoint_c as number).toFixed(1)}°F < ${required.toFixed(1)}°F`);
         if (offenders.length) {
           await reject(409, `I1 conflict at the curve's output ${outputNow.toFixed(1)}°F (${Math.round(latest!.outdoorF as number)}°F outdoor): ${offenders.join("; ")} — raise pump setpoint(s) first`);
