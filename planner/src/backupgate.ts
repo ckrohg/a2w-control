@@ -14,7 +14,8 @@
  *       available), and the tank is below FLOOR_F and not rising, continuously for FLOOR_HOLD ("totally cannot keep up").
  * and re-opens it (the `recovered` rule) once tank ≥ target − OPEN_MARGIN_F (or the HBX is satisfied: no stage called)
  * AND every pump is healthy, continuously for OPEN_HOLD — only a breaker the GATE closed, never sooner than MIN_DWELL
- * after its last action. Thresholds are MEASURED: knowledge/reference/backup-gate-thresholds.md. On the generator or an
+ * after its last action. A pump under a live lag hold (GatePump.held, laghold.ts) is never "failed" for being called and
+ * not heating. Thresholds are MEASURED: knowledge/reference/backup-gate-thresholds.md. On the generator or an
  * unknown supply (#241, generator.ts) every close the rules want is refused: owner rule 2026-11-02, the element never
  * closes automatically on the generator (knowledge/reference/generator-outage-mode.md).
  *
@@ -97,6 +98,14 @@ export interface GatePump {
   state?: string | null;
   /** stagewatch has stage_unserved or fault_called open for the stage wired to this pump */
   stageEpisode?: boolean;
+  /**
+   * A LIVE lag hold is in force on this pump (laghold.ts, phaseb.ts liveHolds): A2W set its setpoint lower on purpose,
+   * so "called but not heating" is the design, not a failure, and its stage episode alone does not make it failed.
+   * Offline or `fault` still does. It stays AVAILABLE and not engaged, so the floor rule ("every available pump is
+   * running and the tank still sits under the floor") does not run while capacity is being held back: the hold is
+   * released first (12 °F under the curve for two polls), and only then is "cannot keep up" judged.
+   */
+  held?: boolean;
 }
 
 export interface GateInput {
@@ -140,7 +149,7 @@ function tickClock(c: Clock, q: boolean | null, now: number): void {
 
 const label = (p: GatePump) => p.name?.trim() || p.id;
 export const failedReason = (p: GatePump): string | null =>
-  !p.online ? "offline" : p.state === "fault" ? "fault" : p.stageEpisode ? "called but not heating (stage episode open)" : null;
+  !p.online ? "offline" : p.state === "fault" ? "fault" : p.stageEpisode && !p.held ? "called but not heating (stage episode open)" : null;
 const engaged = (p: GatePump) => p.online && (p.state === "heating" || p.state === "defrost");
 const r1 = (v: number | null) => (v == null ? null : Math.round(v * 10) / 10);
 
@@ -364,7 +373,7 @@ export class BackupGate {
   }
 
   private context(i: GateInput, c: GateConditions): string {
-    const ps = (i.pumps ?? []).map((p) => `${label(p)} ${p.online ? p.state ?? "?" : "offline"}${p.stageEpisode ? " (stage episode open)" : ""}`).join(", ");
+    const ps = (i.pumps ?? []).map((p) => `${label(p)} ${p.online ? p.state ?? "?" : "offline"}${p.held ? " (held by A2W's lag hold)" : ""}${p.stageEpisode ? " (stage episode open)" : ""}`).join(", ");
     return `Tank ${c.tank_f ?? "?"} °F / target ${c.target_f ?? "?"} °F, rise ${c.rise_f ?? "?"} °F over 20 min, ` +
       `HBX ${c.called ? "calling" : c.called === false ? "not calling" : "call unknown"}; pumps: ${ps || "unknown"}; ` +
       `breaker ${this.lastRelay ?? "unknown"}.`;

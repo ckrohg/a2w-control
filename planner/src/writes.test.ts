@@ -3,8 +3,9 @@
  * setCurve) refuse 503 when the Pi is disconnected from the hub or the hub's frame is older than PI_STATE_FRESH_MS —
  * the hub keeps serving a dropped Pi's last pumps[] and the writer used to read it as live (the 2026-10-17 17:51Z
  * write → 17:55Z I1 VIOLATION). Connected + fresh is unchanged; restore() stays exempt. #173: status().curve_in_force
- * .shaped is the shared four-field predicate (curveAlreadyInForce), not the old dbt−mbt>4 spread. Plain node:assert
- * under tsx like the other planner suites: npx tsx planner/src/writes.test.ts
+ * .shaped is the shared four-field predicate (curveAlreadyInForce), not the old dbt−mbt>4 spread. Lag hold
+ * (laghold.ts): with a live hold in force both I1 checks ask that the lead pump covers; with none, every online pump.
+ * Plain node:assert under tsx like the other planner suites: npx tsx planner/src/writes.test.ts
  */
 import assert from "node:assert/strict";
 import { HbxWriter, WriteError, PI_STATE_FRESH_MS, PI_CLOCK_SKEW_MAX_S, piStateUnverifiable, deviceWritesInFlight, withDeviceLock } from "./writes";
@@ -200,5 +201,56 @@ async function rejects(p: Promise<unknown>, status: number, re: RegExp): Promise
       "counted through the version + audit rows, released before the notification");
     assert.equal(deviceWritesInFlight(), 0);
     console.log("writes.test.ts (#177 device lock + in-flight accounting): all assertions passed");
+  }
+
+  // ── 9. LAG HOLD (laghold.ts, live): with a hold in force both I1 cross-checks ask that the LEAD pump covers; with
+  // none — always, in shadow — every online pump must, exactly as before ─────────────────────────────────────────────
+  {
+    const mixed = (c1: number, c2: number, online2 = true) => [
+      { id: "pump1", name: "Pump 1", online: true, setpoint_c: c1 },
+      { id: "pump2", name: "Pump 2", online: online2, setpoint_c: c2 },
+    ];
+    const live = (ps: ReturnType<typeof mixed>, held?: () => ReadonlySet<string>) => {
+      const h = harness(() => ({ pi_connected: true, ts: nowS() - 15, pumps: ps }));
+      if (held) h.writer.setLagHolds(held);
+      return h;
+    };
+    const HELD = () => new Set(["pump1"]);
+    // setTarget(128) needs 133 °F: 57 °C (134.6 °F) covers; 56 °C (132.8 °F) and 55 °C (131 °F) do not
+    const none = live(mixed(55, 57));
+    await rejects(none.writer.setTarget(128, "autopilot"), 409, /^I1 conflict: pump1 at 131\.0°F < 133°F — raise pump setpoint\(s\) first/);
+    assert.equal(none.patches.length, 0, "no hold: the low pump blocks the write, as before");
+    await rejects(live(mixed(55, 57), () => new Set()).writer.setTarget(128, "autopilot"), 409, /^I1 conflict: pump1 /);
+    // a hold on pump1 and the lead (pump2) covers: the held pump does not block the write
+    const held = live(mixed(55, 57), HELD);
+    const r = await held.writer.setTarget(128, "autopilot");
+    assert.equal(r.ok, true); assert.equal(held.patches.length, 1); assert.equal(held.audits.at(-1)?.result, "accepted");
+    // the lead does not cover: refused, and BOTH pumps are named — nobody is excused
+    const low = live(mixed(55, 56), HELD);
+    await rejects(low.writer.setTarget(128, "autopilot"), 409, /^I1 conflict: pump1 at 131\.0°F < 133°F; pump2 at 132\.8°F < 133°F — /);
+    assert.equal(low.patches.length, 0);
+    // the lead is offline: the held pump is the whole plant, and it does not cover
+    await rejects(live(mixed(55, 57, false), HELD).writer.setTarget(128, "autopilot"), 409, /^I1 conflict: pump1 at 131\.0°F < 133°F — /);
+    // the hold excuses the held pump only: the other pump low is still the 409
+    await rejects(live(mixed(57, 55), HELD).writer.setTarget(128, "autopilot"), 409, /^I1 conflict: pump2 at 131\.0°F < 133°F — /);
+    // the set is read at every write: once Phase B releases the hold, every pump must cover again
+    let holds = new Set(["pump1"]);
+    const rel = live(mixed(55, 57), () => holds);
+    holds = new Set();
+    await rejects(rel.writer.setTarget(128, "autopilot"), 409, /^I1 conflict: pump1 /);
+    // a hold never stands in for a live Pi: the #167 refusal comes first
+    const gone = harness(() => ({ pi_connected: false, ts: nowS() - 600, pumps: mixed(55, 57) }));
+    gone.writer.setLagHolds(HELD);
+    await rejects(gone.writer.setTarget(128, "autopilot"), 503, /^Pi disconnected from the hub — cannot verify I1/);
+
+    // setCurve: the same rule against the curve's output at the live outdoor (129.2 °F at 30 °F → 134.2 °F needed)
+    const cNone = live(mixed(55, 57));
+    await rejects(cNone.writer.setCurve(CURVE, "autopilot"), 409, /^I1 conflict at the curve's output 129\.2°F \(30°F outdoor\): pump1 at 131\.0°F < 134\.2°F — raise pump setpoint\(s\) first$/);
+    assert.equal(cNone.patches.length, 0);
+    const cHeld = live(mixed(55, 57), HELD);
+    const rc = await cHeld.writer.setCurve(CURVE, "autopilot");
+    assert.equal(rc.ok, true); assert.equal(cHeld.patches.length, 1);
+    await rejects(live(mixed(55, 56), HELD).writer.setCurve(CURVE, "autopilot"), 409, /: pump1 at 131\.0°F < 134\.2°F; pump2 at 132\.8°F < 134\.2°F — /);
+    console.log("writes.test.ts (lag hold: the lead pump covers I1): all assertions passed");
   }
 })().catch((e) => { console.error(e); process.exit(1); });

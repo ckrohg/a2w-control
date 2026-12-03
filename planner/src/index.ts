@@ -60,6 +60,7 @@ import {
   digest, etDay, etHour, etDayStart, evaluatedChecks, pumpRetryAllowed, type Verdict, type DayRow, type TrendOut, type StoppedPump, type CheckKind,
 } from "./pumphealth";
 import { PhaseB, operativeLeadF, staleProofApplicable, staleProofNote, type OperativeLead } from "./phaseb";
+import { parseLagHoldConfig, i1Uncovered, type LagHoldSignals } from "./laghold";
 import { decayScanOnce } from "./decay";
 import { pushTankUa } from "./tank-ua-push";
 import { pushTankReheat } from "./tank-reheat-push";
@@ -242,14 +243,22 @@ const PHASE_B_PUMPS = (process.env.PHASE_B_PUMPS ?? "pump1,pump2").split(",").ma
 const SHAPED_CURVE_MODE = parseShapedCurveMode(process.env.SHAPED_CURVE);
 const SHAPED_CURVE = SHAPED_CURVE_MODE === "live";
 const SHAPED_CURVE_STAMP = SHAPED_CURVE_MODE !== "off";
+// LAG HOLD (laghold.ts, owner design 2026-12-03): LAG_HOLD=off | shadow | live, default SHADOW — Phase B decides per pump
+// whether the lag pump would be held at a lower setpoint, records it on /health.phase_b.lag_hold and sends the normal
+// value. live (the owner's later call, with HBX lagT ≈ 10) sends the hold value to the held pump. LAG_HOLD_DEPTH_F = 8.
+const LAG_HOLD_CFG = parseLagHoldConfig(process.env);
+for (const e of LAG_HOLD_CFG.errors) console.warn(e);
 const phaseB = PHASE_B_ENABLED && hub
   ? new PhaseB(store, hub, PHASE_B_PUMPS, PHASE_B_DRY_RUN, ntfyDelivered, SHAPED_CURVE,
       // Phase B writes through the hub (not writes.ts): gate it on the SAME lease the HBX writes honour — checked
       // FRESH against the DB row before every send, exactly like writes.ts does — and on the shutdown barrier
       // (codex passes 1–2 on #162: the dying container must not renew a 90-min pump lease, and a cached held=true
       // can be stale after 12 min of failed renews while a successor has claimed the row).
-      async () => !shuttingDown && (!WRITER_LEASE_ENABLED || await store.holdsWriterLease(INSTANCE_ID, INSTANCE_FRESH_MS)))
+      async () => !shuttingDown && (!WRITER_LEASE_ENABLED || await store.holdsWriterLease(INSTANCE_ID, INSTANCE_FRESH_MS)),
+      LAG_HOLD_CFG.mode === "off" ? null : { mode: LAG_HOLD_CFG.mode, depthF: LAG_HOLD_CFG.depthF, signals: () => lagHoldSignals() })
   : null;
+/** The pump ids a LIVE lag hold is in force on right now (empty in shadow and off): what the alarms and I1 excuse. */
+const lagHeld = (): Set<string> => new Set(Object.keys(phaseB?.liveHolds() ?? {}));
 
 // SPAN backup-element power alarm — an INDEPENDENT net (vs the HBX's own backup_called decision
 // flag) that pages when the 16.5 kW element draws REAL energy. Uses the SPAN CLOUD API (SRP login,
@@ -342,6 +351,7 @@ let predictedCapLatched = false; // one predictive cap alert per episode
 const ADJACENCY_SETBACK_SHADOW = process.env.ADJACENCY_SETBACK_SHADOW === "1";
 if (PHASE_B_ENABLED && !hub) console.warn("PHASE_B_ENABLED but no hub configured — tracking disabled");
 if (phaseB) console.log(`PHASE B ${PHASE_B_DRY_RUN ? "DRY-RUN" : "ACTIVE"} for ${PHASE_B_PUMPS.join(", ")} (target + ${5}°F, leased)`);
+if (phaseB) console.log(`LAG HOLD ${LAG_HOLD_CFG.mode.toUpperCase()} (depth ${LAG_HOLD_CFG.depthF}°F)${LAG_HOLD_CFG.mode === "shadow" ? " — decides and records only; every pump is sent the tracking value" : ""}`);
 
 const cToF = (c: number) => (c * 9) / 5 + 32;
 
@@ -617,8 +627,9 @@ async function checkI1(op: OperativeLead | null): Promise<void> {
     state.pumps.map((p) => [p.id, p.setpoint_c != null ? Math.round(cToF(p.setpoint_c) * 10) / 10 : null]),
   );
   const required = tankTargetF + DEFAULT_OPTS.i1MarginF;
-  const offenders = state.pumps
-    .filter((p) => p.online && p.setpoint_c != null && cToF(p.setpoint_c) < required)
+  // every online pump — or, while a LIVE lag hold is in force, the lead / tracking pump (laghold.ts i1Uncovered): the
+  // held pump sits lower on purpose and the lead still ends the call. No hold in force (always, in shadow) = unchanged.
+  const offenders = i1Uncovered(state.pumps, required, lagHeld())
     .map((p) => `${p.id} setpoint ${cToF(p.setpoint_c as number).toFixed(1)}°F < required ${required.toFixed(1)}°F`);
   if (offenders.length && !i1Violated) {
     i1Violated = true;
@@ -821,7 +832,8 @@ async function checkStages(reading: SlxReading, state: HubState | null, anyStage
       : await store.pumpFaultCodes().catch(() => ({} as Record<string, { codes: string[]; ts: number }>));
     pumps = annotateFaultCodes(live, codes, Date.now() / 1000);
   }
-  const events = stageWatch.step({ nowMs: Date.now(), stagesCalled: reading.stagesCalled, pumps, lagTMin: lastLagTMin });
+  // held: a called pump under a LIVE lag hold is waiting by design — its unserved clock is suspended (empty in shadow)
+  const events = stageWatch.step({ nowMs: Date.now(), stagesCalled: reading.stagesCalled, pumps, lagTMin: lastLagTMin, held: lagHeld() });
   if (alertStateRestored && pumps != null && reading.stagesCalled != null) stageEvaluatedSinceRestore = true;
   for (const e of events) {
     if (e.kind === "open") {
@@ -1181,10 +1193,12 @@ async function checkBackupGate(reading: SlxReading): Promise<void> {
   };
   // per-stage episodes (stagewatch, stepped just before this in the same poll) mark the pump wired to that stage
   const stages = stageWatch.status();
+  const held = lagHeld(); // a pump under a LIVE lag hold is not "failed" for being called and not heating (empty in shadow)
   const pumps: GatePump[] | null = state && !blind
     ? state.pumps.map((p) => ({
         id: p.id, name: p.name, online: p.online, state: p.online ? p.state ?? null : "offline",
         stageEpisode: Object.values(stages).some((s) => s.pump === p.id && (s.unserved_open || s.fault_open)),
+        held: held.has(p.id),
       }))
     : null;
   backupGateBlind = blind;
@@ -1276,6 +1290,34 @@ async function genEpisode(key: "lockout" | "shed", on: boolean, title = "", body
     genOpen.delete(key);
     await alerts.close(genKind, key);
   }
+}
+
+/**
+ * LAG HOLD (laghold.ts): what Phase B's decision reads beyond its own lead terms. The HBX polls of the last 45 min (the
+ * stage relays say which stage leads; the tank feeds the two-poll deep-deficit release), the hub frame checkI1 read at
+ * the top of THIS poll (no extra hub traffic; an older one is not this poll's and counts as unknown), the stage watch's
+ * open episodes, and one_pump_losing per pump. That check runs after the poll (checkPumpHealth), so its state here is
+ * the previous tick's: a hold is released on the Phase B cycle after the episode opens. Unknown anything ⇒ track.
+ */
+async function lagHoldSignals(): Promise<LagHoldSignals> {
+  const nowMs = Date.now();
+  const polls = await store.tankWindow(new Date(nowMs - 45 * 60_000));
+  const hs = healthHubState && nowMs - healthHubState.atMs <= 2 * 60_000 ? healthHubState.state : null;
+  const blind = hs ? piStateUnverifiable(hs) : "no hub state from this poll";
+  const stages = stageWatch.status();
+  const checks = pumpWatch.status();
+  return {
+    stageMap: STAGE_MAP.map,
+    polls,
+    pumps: hs && !blind
+      ? hs.pumps.map((p) => ({
+          id: p.id, name: p.name, online: p.online, state: p.online ? p.state ?? null : "offline", deliberate_stop: p.deliberate_stop ?? null,
+          stageEpisode: Object.values(stages).some((s) => s.pump === p.id && (s.unserved_open || s.fault_open)),
+        }))
+      : null,
+    pumpsBlind: blind,
+    losing: Object.values(STAGE_MAP.map).filter((id) => pumpWatch.isOpen("one_pump_losing", id) || checks[id]?.one_pump_losing?.state === "tripped"),
+  };
 }
 
 async function checkUnservedCall(reading: SlxReading): Promise<void> {
@@ -2140,6 +2182,9 @@ if (autopilot) writer.setPlanCommand(() => autopilot.planCommand());
 // writes it once they cover it. Only while Phase B is actually sending: in dry-run nothing would raise them, so such a
 // boost is refused 409 as before.
 if (phaseB) writer.setBoostLead({ canLead: () => !phaseB.isDryRun, set: (t, exp) => phaseB.setPendingBoost(t, exp) });
+// LAG HOLD live: while Phase B holds the lag pump lower on purpose, the writer's I1 cross-checks ask that the lead /
+// tracking pump covers the target (laghold.ts i1Uncovered). The set is empty in shadow, so nothing changes there.
+if (phaseB) writer.setLagHolds(lagHeld);
 
 // Identification driver (identify.ts — a2w's half of gtm#1616, the "switchback driver" of #137): runs
 // RANDOMISED supply-water probes drawn from TempIQ's identification plan so U4 can MEASURE each
@@ -2375,6 +2420,9 @@ async function loopBody(): Promise<void> {
   } catch (e) {
     consecutiveFailures++;
     console.error(`poll failed (${consecutiveFailures} consecutive):`, (e as Error).message);
+    // LAG HOLD live: a failed poll may have run no Phase B cycle, so nothing re-judged the hold — unknown ⇒ track. A
+    // no-op unless this process holds a pump live (never in shadow), and harmless after a cycle that did run.
+    if (phaseB) await phaseB.releaseLagHolds("the poll failed").catch((err) => console.error("lag-hold release failed:", (err as Error).message));
     if (consecutiveFailures === OFFLINE_AFTER_FAILURES && !offlineAlerted) {
       offlineAlerted = true;
       await ntfy(
@@ -2723,7 +2771,10 @@ async function main(): Promise<void> {
               ? { mode: PHASE_B_DRY_RUN ? "dry-run" : "active", pumps: PHASE_B_PUMPS, lastRunAt: phaseB.lastRunAt, lastResults: phaseB.lastResults, fail_streak: phaseB.streaks(),
                   lead: phaseB.lastLead ? { ...phaseB.lastLead, boost_f: phaseB.pendingBoostF } : null,
                   // the two episodes the owner is emailed about (owneralerts.ts): true while one is open
-                  owner_alerts: phaseB.ownerEpisodes() }
+                  owner_alerts: phaseB.ownerEpisodes(),
+                  // LAG HOLD (laghold.ts): per pump track | hold, why, and what LIVE would send (would_send_c) beside what
+                  // this cycle sent (sent_c). mode shadow = nothing differs from normal tracking; holding = live holds now.
+                  lag_hold: { ...(phaseB.lagHoldStatus() ?? { mode: "off" }), config_errors: LAG_HOLD_CFG.errors } }
               : "disabled",
             // #136: the per-poll floor re-check — last decision and the raises it made in the past 24 h.
             demand_floor_cadence: (() => {

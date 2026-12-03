@@ -13,6 +13,10 @@
  * while the stop lasts. One edge instead, PAGED by policy (alertpolicy.ts episodeTier):
  *   stopped_reminder — stage N called while its pump has been switched off outside A2W for ≥ STOPPED_REMIND_MS: once
  *                      per stop (a forgotten switch-off in January matters); it closes when the pump is back.
+ * Lag hold (laghold.ts, LIVE only): a called pump A2W is deliberately holding at a lower setpoint (`held`, from Phase B's
+ * liveHolds) is waiting by design, not unserved. While the hold is in force the stage_unserved clock is SUSPENDED, as in
+ * defrost: it neither runs nor resets, and an episode already open stays open. Once the hold is released the pump is
+ * judged as usual. A fault is still a fault: fault_called is unchanged, and a faulted pump is never excused as held.
  * Pure (no I/O): index.ts feeds it the poll's HBX stages, the hub's pump states (only when piStateUnverifiable says
  * they are live), fault codes (from the hub's fault list on #190 bridges, else the mirror's pump_snapshots), and lagT
  * from the HBX config.
@@ -108,6 +112,8 @@ interface StageState {
   /** #212: the reminder episode is open / the stop (its `since`) already reminded about — one reminder per stop */
   reminderOpen: boolean;
   remindedFor: number | null;
+  /** the last step saw this stage called with its pump under a lag hold: the unserved clock was suspended */
+  lagHold: boolean;
 }
 
 const label = (p: StagePump | undefined, id: string) => p?.name?.trim() || id;
@@ -132,7 +138,7 @@ export class StageWatch {
 
   constructor(private readonly map: Record<string, string>, private readonly graceMs = STAGE_START_GRACE_MS,
               private readonly remindMs = STOPPED_REMIND_MS) {
-    for (const k of Object.keys(map)) this.st[k] = { calledMs: 0, lastStepMs: null, unservedOpen: false, faultOpen: false, lastPumpState: null, reminderOpen: false, remindedFor: null };
+    for (const k of Object.keys(map)) this.st[k] = { calledMs: 0, lastStepMs: null, unservedOpen: false, faultOpen: false, lastPumpState: null, reminderOpen: false, remindedFor: null, lagHold: false };
   }
 
   /** true while a stopped-pump reminder is open: index.ts then reads the hub even without a call, so it can close */
@@ -152,9 +158,10 @@ export class StageWatch {
   /**
    * One poll. `stagesCalled` = the HBX's stage relays (index 0 = stage 1), null when unknown; `pumps` = the hub's pump
    * states, or null when they cannot stand in for the live pumps (hub unreachable, Pi disconnected, stale frame) — then
-   * nothing moves: no clock, no page, no close.
+   * nothing moves: no clock, no page, no close. `held` = the pump ids a LIVE lag hold is in force on right now
+   * (phaseb.ts liveHolds; absent or empty = none, which is always the case in shadow).
    */
-  step(i: { nowMs: number; stagesCalled: boolean[] | null; pumps: StagePump[] | null; lagTMin: number | null }): StageEvent[] {
+  step(i: { nowMs: number; stagesCalled: boolean[] | null; pumps: StagePump[] | null; lagTMin: number | null; held?: ReadonlySet<string> | null }): StageEvent[] {
     const out: StageEvent[] = [];
     if (i.stagesCalled == null || i.pumps == null) {
       for (const s of Object.values(this.st)) s.lastStepMs = null; // a blind spell never counts as called time
@@ -163,6 +170,7 @@ export class StageWatch {
     const lagT = i.lagTMin != null ? `${i.lagTMin} min` : "lagT";
     for (const [stage, pumpId] of Object.entries(this.map)) {
       const s = this.st[stage];
+      s.lagHold = false;
       const called = i.stagesCalled[Number(stage) - 1] === true;
       const pump = i.pumps.find((p) => p.id === pumpId);
       const stop = stopOf(pump);
@@ -235,7 +243,10 @@ export class StageWatch {
       // Time is credited only BETWEEN two observations that were both called-not-heating-not-defrost (codex pass 5):
       // an interval that began heating or in defrost is not unserved time; a gap longer than MAX_STEP_MS (skipped
       // polls) credits nothing (pass 1). Defrost SUSPENDS the clock — it neither runs nor resets.
-      if (defrost) { s.lastStepMs = null; }
+      // So does a lag hold in force (laghold.ts, live): the pump is online, not faulted, and waiting on its own
+      // thermostat because A2W set it lower on purpose. The first observation after the release starts crediting again.
+      s.lagHold = i.held?.has(pumpId) === true && !!pump && pump.online && !faulted(pump);
+      if (defrost || s.lagHold) { s.lastStepMs = null; }
       else {
         const gap = s.lastStepMs == null ? 0 : Math.max(0, i.nowMs - s.lastStepMs);
         s.calledMs += gap > MAX_STEP_MS ? 0 : gap;
@@ -262,11 +273,12 @@ export class StageWatch {
     };
   }
 
-  status(): Record<string, { pump: string; called_not_heating_min: number; unserved_open: boolean; fault_open: boolean; stopped_reminder_open: boolean; pump_state: string | null }> {
+  status(): Record<string, { pump: string; called_not_heating_min: number; unserved_open: boolean; fault_open: boolean; stopped_reminder_open: boolean; pump_state: string | null; lag_hold: boolean }> {
     const out: ReturnType<StageWatch["status"]> = {};
     for (const [stage, pumpId] of Object.entries(this.map)) {
       const s = this.st[stage];
-      out[stage] = { pump: pumpId, called_not_heating_min: Math.round(s.calledMs / 6_000) / 10, unserved_open: s.unservedOpen, fault_open: s.faultOpen, stopped_reminder_open: s.reminderOpen, pump_state: s.lastPumpState };
+      out[stage] = { pump: pumpId, called_not_heating_min: Math.round(s.calledMs / 6_000) / 10, unserved_open: s.unservedOpen, fault_open: s.faultOpen, stopped_reminder_open: s.reminderOpen, pump_state: s.lastPumpState,
+        lag_hold: s.lagHold }; // true = called, held by A2W's lag hold at the last step: the unserved clock is suspended
     }
     return out;
   }

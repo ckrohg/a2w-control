@@ -8,13 +8,14 @@
  *   - Jul 22 – Aug 7 (lagT 60, HP2 faulted for weeks, HP1 joining as lag stage with the HBX backup call ~60 min in): NOTHING
  *     — the remaining pump always recovered the tank inside the 90-min hold;
  *   - Aug 12–13 (20.1 h stage-2 call, HP2 fault, HP1 never called): one would-close, one would-open;
- * plus the floor rule, blind spells, dwell, restore, the live command / override / re-open-disabled paths, and the
- * generator rule (#241, owner 2026-11-02: never a close on the generator or an unknown supply).
+ * plus the floor rule, blind spells, dwell, restore, the live command / override / re-open-disabled paths, the
+ * generator rule (#241, owner 2026-11-02: never a close on the generator or an unknown supply), and the lag hold
+ * (laghold.ts): a pump A2W holds on purpose is not failed for waiting, and is judged as usual once released.
  * Run with: npx tsx planner/src/backupgate.test.ts
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { BackupGate, BG, DEFAULT_THRESHOLDS, parseGateConfig, type GateEvent, type GateInput, type GatePump } from "./backupgate";
+import { BackupGate, BG, DEFAULT_THRESHOLDS, failedReason, parseGateConfig, type GateEvent, type GateInput, type GatePump } from "./backupgate";
 import { StageWatch, DEFAULT_STAGE_PUMP_MAP } from "./stagewatch";
 import { GEN, OutageFeed, assess, type Comfort } from "./generator";
 
@@ -199,6 +200,36 @@ function run(g: BackupGate, from: number, to: number, f: (m: number) => Partial<
   // ... while a steady climb (+1 °F / 5 min from 100) never does: it pauses, then the deficit closes and resets it
   assert.equal(run(new BackupGate(), 0, 400, (m) => ({ tankF: Math.min(125, 100 + m / 5), tankTargetF: 120, stagesCalled: [true, true],
     pumps: [P("pump1", "heating"), P("pump2", "fault")] })).length, 0);
+}
+
+// ── 7c. LAG HOLD (laghold.ts, live): a pump A2W holds on purpose is not "failed" for being called and not heating ───────
+{
+  // HP2 leads and heats; HP1 is called, idle, and carries a stage episode that opened before the hold began
+  const input = (held: boolean) => () => ({ tankF: 105, tankTargetF: 120, stagesCalled: [true, true],
+    pumps: [P("pump1", "idle", { stageEpisode: true, held }), P("pump2", "heating")] });
+  assert.equal(run(new BackupGate(), 0, 200, input(false)).length, 1, "not held: the stage episode makes it failed, as before");
+  const g = new BackupGate();
+  assert.equal(run(g, 0, 400, input(true)).length, 0, "held: waiting by design, never failed_not_recovering");
+  const c = g.conditions({ nowMs: at(400), ...input(true)() });
+  assert.deepEqual(c.failed, []); assert.deepEqual(c.available, ["pump1", "pump2"]);
+  assert.equal(c.failed_not_recovering, false);
+  assert.equal(c.all_available_engaged, false, "held = available and not running: the floor rule waits while capacity is held back");
+  assert.equal(failedReason(P("pump1", "idle", { stageEpisode: true, held: true })), null);
+  assert.equal(failedReason(P("pump1", "idle", { stageEpisode: true })), "called but not heating (stage episode open)");
+  // a tank under the floor with a pump held does not close by the floor rule (the hold is released first, at 12 °F under)
+  assert.equal(run(new BackupGate(), 0, 120, () => ({ tankF: 97, pumps: [P("pump1", "idle", { held: true }), P("pump2", "heating")] })).length, 0);
+  // the hold excuses waiting, not a dead unit: held and faulted, or held and offline, is failed
+  assert.equal(failedReason(P("pump1", "fault", { held: true })), "fault");
+  assert.equal(failedReason(P("pump1", "offline", { held: true })), "offline");
+  assert.equal(run(new BackupGate(), 0, 200, () => ({ ...input(true)(), pumps: [P("pump1", "fault", { held: true }), P("pump2", "heating")] })).length, 1);
+  // once released (held false again) the same open episode counts, and the gate closes on its usual clock
+  const r = new BackupGate();
+  const ev = run(r, 0, 300, (m) => input(m < 100)());
+  assert.equal(ev.length, 1); assert.equal(ev[0].e.rule, "failed_not_recovering");
+  assert.equal(ev[0].m, 190, `90 min after the release at m=100 (at ${ev[0].m})`);
+  // the page says which pump was being held
+  const body = run(new BackupGate(), 0, 60, () => ({ tankF: 97, pumps: [P("pump1", "heating", { held: true }), P("pump2", "heating")] }))[0].e.body;
+  assert.match(body, /pump1 heating \(held by A2W's lag hold\), pump2 heating/);
 }
 
 // ── 8. recovery, dwell and restore (shadow: the state is virtual) ──────────────────────────────────────────────────────

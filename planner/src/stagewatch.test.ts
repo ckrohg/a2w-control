@@ -6,8 +6,9 @@
  * hub state moves nothing; restore() closes instead of re-paging. #212: a pump a person switched off (the Pi's
  * per-pump deliberate_stop, in the hub frame shape the bridge sends: offline, Air-Water 2 OPEN) is not unserved or
  * faulted, closes what was open, and pages ONE reminder per stop when its stage is called 4 h into it; the "no heat"
- * helper. #190: fault codes from the frame's list (never P17), else the mirror, for each active_faults shape. Run with:
- * npx tsx planner/src/stagewatch.test.ts
+ * helper. #190: fault codes from the frame's list (never P17), else the mirror, for each active_faults shape. Lag hold
+ * (laghold.ts, live): a called pump A2W holds on purpose suspends the unserved clock and pages again once released.
+ * Run with: npx tsx planner/src/stagewatch.test.ts
  */
 import assert from "node:assert/strict";
 import { StageWatch, annotateFaultCodes, liveCodes, parseStagePumpMap, partitionRestore, calledStagesAllStopped, DEFAULT_STAGE_PUMP_MAP, STAGE_START_GRACE_MS, STOPPED_REMIND_MS, type StagePump, type StageEvent } from "./stagewatch";
@@ -287,6 +288,61 @@ for (const bad of ["{", "[]", '{"0":"pump1"}', '{"1":""}', '{"one":"pump1"}', "{
   assert.deepEqual(mixed[0].fault_codes, ["E05"], "mixed fleet: the old bridge's pump reads the mirror");
   assert.deepEqual(mixed[1].fault_codes, ["E21"], "mixed fleet: the new bridge's pump reads its frame");
   assert.equal(mixed[2], idle, "a pump not in fault passes through untouched");
+}
+
+// ── LAG HOLD (laghold.ts, live): a called pump A2W holds on purpose is not unserved; once released it is ───────────────
+{
+  const held: ReadonlySet<string> = new Set(["pump1"]);
+  /** both stages called (the HBX added stage 1 at lagT), HP2 leads and heats; HP1 in `p1`, held or not */
+  const step = (w: StageWatch, m: number, p1: StagePump, h: ReadonlySet<string> | null) =>
+    w.step({ nowMs: min(m), stagesCalled: [true, true], pumps: [p1, hp2("heating")], lagTMin: 10, held: h });
+
+  // an hour called and idle under the hold: waiting by design, never a page, and no called-not-heating time
+  const w = new StageWatch({ ...DEFAULT_STAGE_PUMP_MAP });
+  for (let m = 0; m <= 60; m += 5) assert.deepEqual(step(w, m, hp1("idle"), held), [], `held at ${m} min`);
+  assert.equal(w.status()["1"].called_not_heating_min, 0);
+  assert.equal(w.status()["1"].lag_hold, true, "/health.unserved.stages says why the clock is not running");
+  assert.equal(w.status()["2"].lag_hold, false);
+  // released at 65: the first un-held observation starts the clock, and 10 min of not heating pages as it always did
+  assert.deepEqual(step(w, 65, hp1("idle"), new Set()), []);
+  assert.equal(w.status()["1"].lag_hold, false);
+  assert.deepEqual(step(w, 70, hp1("idle"), null), []);
+  const ev = step(w, 75, hp1("idle"), null);
+  assert.deepEqual(ev.map((e) => [e.kind, e.type, e.stage, e.pumpId]), [["open", "stage_unserved", "1", "pump1"]]);
+  assert.match(ev[0].title, /Stage 1 called 10 min but Heat Pump 1 is not heating/);
+
+  // the hold SUSPENDS the clock, like defrost: time before it is kept, the hold adds none, and it resumes after
+  const s = new StageWatch({ ...DEFAULT_STAGE_PUMP_MAP });
+  const seq: [number, ReadonlySet<string> | null][] = [[0, null], [5, null], [10, held], [20, held], [30, held], [35, null]];
+  for (const [m, h] of seq) assert.deepEqual(step(s, m, hp1("idle"), h), []);
+  assert.equal(s.status()["1"].called_not_heating_min, 5);
+  assert.equal(step(s, 40, hp1("idle"), null).length, 1, "5 min before the hold + 5 after it = the 10-min grace");
+
+  // only the held pump is excused: a hold on HP1 says nothing about HP2
+  const o = new StageWatch({ ...DEFAULT_STAGE_PUMP_MAP });
+  const oe: StageEvent[] = [];
+  for (let m = 0; m <= 10; m += 5) oe.push(...o.step({ nowMs: min(m), stagesCalled: [true, true], pumps: [hp1("idle"), hp2("idle")], lagTMin: 10, held }));
+  assert.deepEqual(oe.map((e) => [e.type, e.pumpId]), [["stage_unserved", "pump2"]]);
+
+  // a fault is still a fault at once, and a faulted or offline pump is never "waiting on its thermostat"
+  const f = new StageWatch({ ...DEFAULT_STAGE_PUMP_MAP });
+  assert.deepEqual(step(f, 0, hp1("fault", E21), held).map((e) => e.type), ["fault_called"]);
+  assert.equal(f.status()["1"].lag_hold, false);
+  assert.deepEqual([step(f, 5, hp1("fault", E21), held).length, step(f, 10, hp1("fault", E21), held).map((e) => e.type)], [0, ["stage_unserved"]]);
+  const d = new StageWatch({ ...DEFAULT_STAGE_PUMP_MAP });
+  const de: StageEvent[] = [];
+  for (let m = 0; m <= 10; m += 5) de.push(...step(d, m, { ...hp1("offline"), online: false }, held));
+  assert.deepEqual(de.map((e) => e.type), ["stage_unserved"], "offline while held is unserved");
+
+  // an episode already open when the hold begins is neither closed nor re-paged by it; it closes when the pump heats
+  const a = new StageWatch({ ...DEFAULT_STAGE_PUMP_MAP });
+  for (let m = 0; m <= 10; m += 5) step(a, m, hp1("idle"), null);
+  assert.equal(a.status()["1"].unserved_open, true);
+  assert.deepEqual(step(a, 15, hp1("idle"), held), []);
+  assert.equal(a.status()["1"].unserved_open, true);
+  assert.deepEqual(step(a, 20, hp1("heating"), held).map((e) => [e.kind, e.type]), [["close", "stage_unserved"]]);
+  // a held pump that started on its own thermostat is simply heating
+  assert.equal(a.status()["1"].lag_hold, false);
 }
 
 console.log("stagewatch.test.ts: all assertions passed");

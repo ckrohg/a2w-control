@@ -36,6 +36,16 @@
  * The pending-boost term (#231): a dashboard boost above the lead is armed rather than refused — writes.ts publishes
  * it here (setPendingBoost), it joins the max for at most 20 min, and the writer lands the boost once the setpoints
  * cover it (the identification up-probe's arming, applied to a human boost).
+ *
+ * LAG HOLD (owner design 2026-12-03, laghold.ts; env LAG_HOLD off | shadow | live, default shadow): the value is per
+ * pump. Every cycle laghold.ts decides, for each pump, `track` (the value above) or `hold` (a lower setpoint for the
+ * pump on the stage that is not leading, so it starts on its own thermostat only on a real dip). SHADOW records the
+ * decision on /health.phase_b.lag_hold and sends the tracking value to every pump, exactly as before. LIVE sends the
+ * hold value to the held pump, on the same 90-minute lease: a planner that dies lets the Pi revert it to baseline.
+ * A release is the next cycle's ordinary tracking write; Phase B has no rate limit of its own, so the only wait is the
+ * poll period and the Pi's per-pump write interval. A cycle that cannot run (no fresh HBX target, a failed poll) raises
+ * a held pump back to the last tracking value (releaseLagHolds): unknown ⇒ track. liveHolds() tells the alarms and the
+ * I1 cross-checks which pumps a hold is legitimately in force on.
  */
 
 import { HubClient } from "./hub";
@@ -43,8 +53,9 @@ import type { Notify } from "./alertpolicy";
 import { Store } from "./store";
 import { DEFAULT_OPTS } from "./shadow";
 import { curveOutputF } from "./curve";
-import { commandForBlock } from "./autopilot";
+import { commandForBlock, blockInForce, curveDecision } from "./autopilot";
 import { PENDING_BOOST_MAX_MS } from "./writes";
+import { decideLagHold, trackAll, LH, type LagHoldDecision, type LagHoldMode, type LagHoldSignals } from "./laghold";
 import { staleReportedTarget, ADOPTION_TOLERANCE_F, type RecentPoll, type StaleReportVerdict } from "./stale-target";
 import type { HubPump, HubState } from "./hub";
 import {
@@ -208,6 +219,26 @@ export function planLeadF(plan: any[] | null | undefined, nowMs: number, outdoor
   };
 }
 
+/**
+ * Pure: why the plan block in force is an excursion (a DHW pre-boost, the sanitize soak, the bank, a storm raise — by
+ * flag or by the legacy reason regex, autopilot.ts curveDecision), or null. Phase B leads such a block's flat target
+ * from the moment it is in force (planLeadF (a)); the lag hold is released for as long as it is.
+ */
+export function excursionInForce(plan: any[] | null | undefined, nowMs: number): string | null {
+  if (!Array.isArray(plan) || plan.length === 0) return null;
+  const d = curveDecision(blockInForce(plan, nowMs));
+  return d.kind === "excursion" ? `the plan block in force is an excursion (${d.reason || "flagged"})` : null;
+}
+
+/** LAG HOLD wiring (laghold.ts), handed to the constructor by index.ts. Absent / null = off: nothing is decided. */
+export interface LagHoldSource {
+  mode: Exclude<LagHoldMode, "off">;
+  /** LAG_HOLD_DEPTH_F */
+  depthF: number;
+  /** this poll's signals: the HBX polls, the hub's live pump states, the stage map, one_pump_losing */
+  signals(): Promise<LagHoldSignals>;
+}
+
 /** Pure: what should each enrolled pump's setpoint be right now? */
 export function computeTracking(
   targetF: number,
@@ -291,7 +322,114 @@ export class PhaseB {
      *  failing for 12 min may still believe it holds the lease while a successor has claimed it — codex pass 2 on
      *  #162), false while the planner does not hold the writer lease or is shutting down. */
     private readonly canWrite: () => Promise<boolean> = async () => true,
+    /** LAG HOLD (laghold.ts): null = off — no decision, no extra read, every pump is sent the tracking value. */
+    private readonly lagHold: LagHoldSource | null = null,
   ) {}
+
+  // ── LAG HOLD ──────────────────────────────────────────────────────────────────────────────────────────────────────
+  /** the last cycle's decision, what was sent per pump, and when — /health.phase_b.lag_hold */
+  private lagLast: { atMs: number; d: LagHoldDecision; sentC: Record<string, number | null> } | null = null;
+  /** LIVE: pump → the hold °C the Pi last acked from this process, until an acked tracking write replaces it */
+  private heldC: Record<string, number> = {};
+  /** the tracking value of the last cycle that ran: what a held pump is raised back to when a cycle cannot run */
+  private lastTrackC: number | null = null;
+  /** when a pump's decision (or its hold value) last changed, for the 24-h count: live, each one is a real setpoint write */
+  private lagChanges: number[] = [];
+
+  /**
+   * LIVE only: pump → hold °C for the pumps a hold is legitimately in force on — this process's last cycle decided
+   * `hold`, the Pi acked that value, and the cycle is no older than LH.FRESH_MS. Empty in shadow, in dry-run and after
+   * a release. The stage watch, the backup gate and the I1 cross-checks read it.
+   */
+  liveHolds(nowMs: number = Date.now()): Record<string, number> {
+    const last = this.lagLast;
+    if (this.lagHold?.mode !== "live" || !last || nowMs - last.atMs > LH.FRESH_MS) return {};
+    return Object.fromEntries(Object.entries(this.heldC).filter(([id]) => last.d.pumps[id]?.decision === "hold"));
+  }
+
+  /** Record a decision: one log line per pump whose decision or hold value changed, and the 24-h change count. */
+  private noteLagHold(d: LagHoldDecision, sentC: Record<string, number | null>): void {
+    const now = Date.now();
+    const prev = this.lagLast?.d.pumps ?? {};
+    for (const [id, x] of Object.entries(d.pumps)) {
+      const was = prev[id];
+      if (was && was.decision === x.decision && was.would_send_c === x.would_send_c) continue;
+      if (!was && x.decision === "track") continue; // the first cycle of a process tracking: nothing changed
+      this.lagChanges.push(now);
+      const live = this.lagHold?.mode === "live";
+      console.log(`[lag-hold][${this.lagHold?.mode}] ${id}: ${x.decision === "hold" ? `${live ? "hold" : "would hold"} at ${x.would_send_c} °C` : `${live ? "track" : "would track"} at ${x.would_send_c} °C`} — ${x.reason}`);
+    }
+    this.lagChanges = this.lagChanges.filter((t) => now - t <= 86_400_000);
+    this.lagLast = { atMs: now, d, sentC };
+  }
+
+  /** This cycle's decision (laghold.ts), or null when the lag hold is off. Never throws: unreadable signals ⇒ track. */
+  private async lagHoldDecision(trackC: number, targetF: number | null, planExcursion: string | null, boostF: number | null): Promise<LagHoldDecision | null> {
+    const src = this.lagHold;
+    if (!src) return null;
+    // boost / probe / pre-boost: the terms Phase B leads upward in its max() release the hold for as long as they stand
+    let excursion = planExcursion
+      ?? (boostF != null ? `a dashboard boost to ${boostF} °F is arming` : null)
+      ?? (this.probeTargetF != null ? `an identification probe to ${this.probeTargetF} °F is being led` : null);
+    if (!excursion) {
+      try {
+        const b = await this.store.activeBoost();
+        if (b) excursion = `an owner boost to ${b.targetF} °F is active`;
+      } catch { excursion = "the boost state could not be read (unknown ⇒ track)"; }
+    }
+    // decideLagHold's own first rule, answered here so a boost or an excursion hour costs no signal read
+    if (excursion) return trackAll(this.pumpIds, trackC, `released: ${excursion}`, targetF);
+    try {
+      const s = await src.signals();
+      return decideLagHold({ ...s, nowS: Date.now() / 1000, targetF, trackC, excursion, depthF: src.depthF }, this.pumpIds);
+    } catch (e) {
+      return trackAll(this.pumpIds, trackC, `the lag-hold signals could not be read: ${(e as Error).message} (unknown ⇒ track)`, targetF);
+    }
+  }
+
+  /**
+   * LIVE only: a cycle that could not run (no fresh HBX target, a failed poll) re-judged nothing, so a held pump is
+   * raised back to the last tracking value — the one the other pump still holds under its own lease. Unknown ⇒ track.
+   * A no-op unless this process has a hold in force, so shadow never sends anything here. A send that fails leaves the
+   * pump marked held and is retried on the next such cycle; the lease reverts it to baseline regardless.
+   */
+  async releaseLagHolds(why: string): Promise<void> {
+    const held = Object.keys(this.heldC);
+    if (this.lagHold?.mode !== "live" || !held.length || this.dryRun || this.lastTrackC == null) return;
+    if (!(await this.canWrite().catch(() => false))) return;
+    const trackC = this.lastTrackC;
+    const sentC: Record<string, number | null> = {};
+    for (const id of held) {
+      const res = await this.hub.sendSetpoint(id, trackC, LEASE_MINUTES, "phase-b");
+      await this.store.insertPhaseBLog({ pumpId: id, mode: "active", valueC: trackC, result: res.ok ? "sent" : `failed: ${res.detail}` }).catch(() => {});
+      sentC[id] = res.ok ? trackC : null;
+      if (res.ok) delete this.heldC[id];
+      else console.warn(`[lag-hold][live] ${id}: release to ${trackC} °C failed (${res.detail}) — retried next cycle`);
+    }
+    this.noteLagHold(trackAll(this.pumpIds, trackC, `released: ${why} (unknown ⇒ track)`), sentC);
+  }
+
+  /** /health.phase_b.lag_hold; null when the lag hold is off. */
+  lagHoldStatus(nowMs: number = Date.now()): Record<string, unknown> | null {
+    const src = this.lagHold;
+    if (!src) return null;
+    const last = this.lagLast;
+    return {
+      mode: src.mode,
+      depth_f: src.depthF, restart_diff_f: LH.RESTART_DIFF_F, deep_deficit_f: LH.DEEP_DEFICIT_F, deep_polls: LH.DEEP_POLLS, min_c: LH.MIN_C,
+      at: last ? new Date(last.atMs).toISOString() : null,
+      lead: last?.d.lead ?? null,
+      target_f: last?.d.target_f ?? null, track_c: last?.d.track_c ?? null, hold_c: last?.d.hold_c ?? null,
+      // why nothing is held; null while a hold is decided
+      release: last ? last.d.release : "not evaluated yet",
+      // per pump: the decision, why, what LIVE would send, and what this cycle actually sent (shadow: the tracking value)
+      pumps: last ? Object.fromEntries(Object.entries(last.d.pumps).map(([id, x]) => [id, { ...x, sent_c: last.sentC[id] ?? null }])) : {},
+      // live: the pumps a hold is in force on right now (what the stage watch, the backup gate and I1 excuse)
+      holding: Object.keys(this.liveHolds(nowMs)),
+      // decision changes in the last 24 h (in memory); live, each is one real setpoint write on the lag pump
+      changes_24h: this.lagChanges.filter((t) => nowMs - t <= 86_400_000).length,
+    };
+  }
 
   /** Runtime override of the dry-run flag (W2-A) — flipped from the dashboard Off/Armed switch via
    *  the planner's controller_flags row each poll. The env value only seeds the constructor. */
@@ -328,13 +466,16 @@ export class PhaseB {
   /** The plan's lead terms from the latest shadow plan (planLeadF at the live outdoor, in this instance's shaped-curve
    *  mode — the same SHAPED_CURVE flag index.ts hands the AutoPilot, so the lead reads the block the way the auto-pilot
    *  writes it). Setpoints must LEAD the plan up (esp. the daily 140°F sanitize), or a rising target would deadlock
-   *  I1. Empty on any read failure: the operative target and the device curve still lead. */
-  private async currentPlanLead(outdoorNowF: number | null): Promise<PlanLead> {
+   *  I1. Empty on any read failure: the operative target and the device curve still lead.
+   *  `excursion` rides along for the lag hold (excursionInForce): why the block in force is a pre-boost / soak / bank /
+   *  storm raise, null when it is not — and, when the plan could not be read, that it is unknown (unknown ⇒ track). */
+  private async currentPlanLead(outdoorNowF: number | null): Promise<PlanLead & { excursion: string | null }> {
     try {
       const plans = await this.store.recentPlans(6);
-      return planLeadF(plans.at(-1)?.plan ?? null, Date.now(), outdoorNowF, this.shapedCurve);
+      const plan = plans.at(-1)?.plan ?? null;
+      return { ...planLeadF(plan, Date.now(), outdoorNowF, this.shapedCurve), excursion: excursionInForce(plan, Date.now()) };
     } catch {
-      return EMPTY_LEAD;
+      return { ...EMPTY_LEAD, excursion: "the plan could not be read (unknown ⇒ track)" };
     }
   }
 
@@ -369,6 +510,8 @@ export class PhaseB {
     if (!latest || latest.targetF == null || Date.now() - latest.ts.getTime() > SLX_FRESH_MS) {
       this.lastResults = { _skip: "no fresh HBX target — not tracking on stale data" };
       this.unarmedSince = {}; // nothing written, nothing verified: a "safety net off" run must be unbroken
+      // nothing re-judged the lag hold either: a pump held LIVE goes back to the last tracking value (no-op otherwise)
+      await this.releaseLagHolds("no fresh HBX target").catch((e) => console.error("[lag-hold] release failed:", (e as Error).message));
       return;
     }
     // Track the HIGHER of the operative target and the planned current-hour target so the setpoints
@@ -409,7 +552,20 @@ export class PhaseB {
     this.cycleDetail = {};
     this.leaseSeen = {};
 
-    for (const d of decisions) {
+    // LAG HOLD (laghold.ts): per pump, track or hold — against the curve in force's output (op.curveNowF), not the
+    // lead above. SHADOW decides and records only: `sends` IS `decisions`, so every pump gets the tracking value exactly
+    // as before. LIVE swaps in the hold value for the held pump; lease, logging and failure handling are the same.
+    const trackC = decisions.length ? decisions[0].value_c : null;
+    if (trackC != null) this.lastTrackC = trackC;
+    const lag = trackC == null ? null : await this.lagHoldDecision(trackC, op.curveNowF, plan.excursion, boostF);
+    const holdLive = (id: string): boolean => this.lagHold?.mode === "live" && lag?.pumps[id]?.decision === "hold";
+    const sends: TrackDecision[] = decisions.map((d) => (holdLive(d.pump_id)
+      ? { pump_id: d.pump_id, value_c: lag!.pumps[d.pump_id].would_send_c, reason: `lag hold: ${lag!.pumps[d.pump_id].reason}` }
+      : d));
+    const lagSentC: Record<string, number | null> = {};
+
+    for (const d of sends) {
+      lagSentC[d.pump_id] = null;
       if (this.dryRun) {
         // nothing was attempted, so nothing is failing — the streak and the PAGING latch reset so a later sustained
         // failure after the lane goes active again pages (codex pass 2 on #158); the RECOVERY gate stays, so the
@@ -417,6 +573,7 @@ export class PhaseB {
         this.failStreak[d.pump_id] = 0;
         this.alerted[d.pump_id] = false;
         this.cycleOk[d.pump_id] = null;
+        delete this.heldC[d.pump_id]; // a dry-run cycle manages no hold: the alarms judge the pump as usual
         this.lastResults[d.pump_id] = `DRY-RUN would send ${d.value_c}°C — ${d.reason}`;
         console.log(`[phase-b] ${this.lastResults[d.pump_id]}`);
         await this.store.insertPhaseBLog({ pumpId: d.pump_id, mode: "dry-run", valueC: d.value_c, result: "would-send" }).catch(() => {});
@@ -426,6 +583,7 @@ export class PhaseB {
         // not this planner's turn (lease not held) or the process is handing over — do not touch the pumps; the
         // streak is untouched because nothing was attempted (a lease gap is not a Modbus failure)
         this.cycleOk[d.pump_id] = null;
+        delete this.heldC[d.pump_id]; // not this planner's pump to hold any more
         this.lastResults[d.pump_id] = `skipped ${d.value_c}°C — writer lease not held / handing over`;
         await this.store.insertPhaseBLog({ pumpId: d.pump_id, mode: "active", valueC: d.value_c, result: "skipped: no writer lease" }).catch(() => {});
         continue;
@@ -441,6 +599,11 @@ export class PhaseB {
       this.cycleOk[d.pump_id] = res.ok;
       if (!res.ok) this.cycleDetail[d.pump_id] = res.detail;
       if (res.ok) {
+        // the Pi has this value now: a hold is in force from here, and an acked tracking write ends one. A FAILED
+        // release leaves heldC set (the pump may still sit at the hold) but liveHolds() no longer lists it: the
+        // decision is `track`, so the alarms count the pump again at once.
+        lagSentC[d.pump_id] = d.value_c;
+        if (holdLive(d.pump_id)) this.heldC[d.pump_id] = d.value_c; else delete this.heldC[d.pump_id];
         this.failStreak[d.pump_id] = 0;
         this.alerted[d.pump_id] = false;
         if (this.recoveryPending[d.pump_id]) {
@@ -469,6 +632,7 @@ export class PhaseB {
         }
       }
     }
+    if (lag) this.noteLagHold(lag, lagSentC);
     const state = await this.verifyLeases(decisions.map((d) => d.pump_id));
     await this.ownerAlerts(latest.tankF ?? null, state).catch((e) => console.error("[phase-b] owner alerts failed:", (e as Error).message));
   }
