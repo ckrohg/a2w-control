@@ -235,7 +235,7 @@ export interface LagHoldSource {
   mode: Exclude<LagHoldMode, "off">;
   /** LAG_HOLD_DEPTH_F */
   depthF: number;
-  /** this poll's signals: the HBX polls, the hub's live pump states, the stage map, one_pump_losing */
+  /** this poll's signals: the HBX polls, the hub's live pump states, the stage map, one_pump_losing, the hot-water draw */
   signals(): Promise<LagHoldSignals>;
 }
 

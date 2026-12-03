@@ -29,6 +29,12 @@
  * the pump to its 52 °C baseline, and a Pi that dies leaves a held pump that still starts on its own thermostat.
  * one_pump_losing's own blindness is NOT a release: what blinds it (HBX series, curve) blinds this decision directly,
  * and its mirror pump readings are replaced here by the hub's live frame.
+ *
+ * HOT WATER FLOWING (dhwDraw, from dhwflow.ts; owner 2026-12-03: a shower must never go cold). Checked LAST of the
+ * releases, after every one above and before the hold: while a hot-water draw is active and the tank is under the curve
+ * in force by ANY amount (the same tank and target the deep-deficit rule reads), track — one poll is enough, there is no
+ * 12 °F. With the tank at or above the curve there is nothing to recover and the hold stands. The signal can only
+ * release: absent, null, not active, stale or unknown leaves every rule above exactly as it was, and it never holds.
  */
 
 export const LH = {
@@ -114,6 +120,12 @@ export interface LagHoldSignals {
   pumpsBlind?: string | null;
   /** pump ids whose one_pump_losing verdict is tripped or whose episode is open */
   losing: string[];
+  /**
+   * Hot water is being drawn (dhwflow.ts dhwDrawActive: the monitor's sample is fresh, connected, flowing, and has
+   * flowed long enough to be a shower rather than a sink); `reason` reads "hot water has been flowing for N min".
+   * null or absent = no such signal (the poller is dormant). It only ever adds a release.
+   */
+  dhwDraw?: { active: boolean; reason: string } | null;
 }
 export interface LagHoldInput extends LagHoldSignals {
   /** now, in seconds, on the polls' clock */
@@ -211,6 +223,19 @@ export function decideLagHold(i: LagHoldInput, pumpIds: string[]): LagHoldDecisi
     dip = ` The tank is ${r1(deficit)} °F under the curve on this poll only: one poll is a dip, not a trend.`;
   }
 
+  // hot water is flowing (dhwflow.ts): a shower must never go cold, so ANY deficit releases — on one poll, with no
+  // 12 °F. At or above the curve there is nothing to recover and the hold stands. This branch can only release.
+  let dhw = "";
+  const draw = i.dhwDraw ?? null;
+  if (draw !== null && draw.active === true) {
+    if (deficit > 0) {
+      const under = r1(deficit) >= 0.1 ? `${r1(deficit)} °F` : "less than 0.1 °F";
+      return track(`released: ${draw.reason || "hot water is flowing"} and the tank is ${under} under target ` +
+        `(${r1(tank)} °F against ${r1(targetF)} °F)`, lead);
+    }
+    dhw = ` Hot water is flowing, but the tank (${r1(tank)} °F) is not under the curve in force: no release.`;
+  }
+
   const holdC = holdSetpointC(targetF, i.trackC, depthF);
   if (holdC >= i.trackC) return track(`nothing to hold: the hold setpoint would be ${holdC} °C, not below the tracking ${i.trackC} °C`, lead, holdC);
   const startF = cToF(holdC) - LH.RESTART_DIFF_F;
@@ -223,7 +248,7 @@ export function decideLagHold(i: LagHoldInput, pumpIds: string[]): LagHoldDecisi
       pumps[id] = {
         decision: "hold", would_send_c: holdC,
         reason: `stage ${stage} is not the lead (stage ${leadStage}: ${name}, ${p.state}): held at ${holdC} °C, so it starts on its own only when its return ` +
-          `falls below about ${r1(startF)} °F, ${r1(targetF - startF)} °F under the curve in force (${r1(targetF)} °F).${dip}`,
+          `falls below about ${r1(startF)} °F, ${r1(targetF - startF)} °F under the curve in force (${r1(targetF)} °F).${dip}${dhw}`,
       };
     }
   }

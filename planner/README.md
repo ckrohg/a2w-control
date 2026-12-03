@@ -32,7 +32,7 @@ What the reader half does every poll:
   `pump_health`, `backup_gate`, `pi`, `drift`, `forecast`, `instance`, `tz`, `writer_lease`, `i1`,
   `tempiq_push`, `tempiq_read`, `tempiq_windows`, `identification`, `curve`, `phase_b`,
   `demand_floor_cadence`, `winter_solver`, `winter_dp`, `demand_forecast`, `thermal`, `storm`,
-  `dhw`, `hygiene`. The sections below say what each one carries.
+  `dhw_flow`, `dhw`, `hygiene`. The sections below say what each one carries.
 
 ## Demand-floor cadence (#136)
 
@@ -203,15 +203,49 @@ poll.
   - an owner boost is active or arming (#231), an identification probe is being led, or the plan block in force is an
     excursion (DHW pre-boost, sanitize soak, bank, storm). These are the terms Phase B leads upward;
   - anything is stale or unknown: the newest HBX reading older than 7.5 min, relays or tank missing, the lead not
-    known, the curve unknown, the hub's pump states unverifiable (#167), the plan or boost state unreadable.
+    known, the curve unknown, the hub's pump states unverifiable (#167), the plan or boost state unreadable;
+  - hot water is being drawn and the tank is under the curve in force by any amount (Hot-water flow release, below).
+    Checked last, after every release above.
 
 | threshold | value | |
 |---|---|---|
 | `LAG_HOLD_DEPTH_F` | 8 °F (env, 4–11) | how deep a dip under the curve in force one pump handles alone |
 | restart differential | 9 °F | reg 2010 (about 5 °C), measured 2026-12-03; a constant in `laghold.ts` |
 | deep deficit | 12 °F on 2 polls | release; the depth may not reach it, so the pump's own start always comes first |
+| hot-water draw | flow seen for 2 min (env, 0–10), tank under the curve at all | release on one poll; see below |
 | HBX freshness | 450 s | an older reading, or a longer gap between polls, is unknown |
 | hold floor | 45 °C | Phase B never sends below it |
+
+**Hot-water flow release (`dhwflow.ts`).** A shower must never go cold, so a hot-water draw does not wait for the trend
+rules that a zone call or a standby loss waits for. A Streamlabs Monitor on the house hot-water line ("6BB Hot Water",
+reports flow above 0.5 gpm) is read from the Streamlabs cloud every `DHW_FLOW_POLL_SECONDS`: a Cognito SRP login, as
+`spanwatch.ts` does for SPAN, then one read-only `GET /devices/{id}` for `flowing` and `connected`. A draw is **active**
+when the newest sample is at most 3 poll intervals old, the monitor is connected, and water has been seen flowing for
+`DHW_FLOW_MIN_MINUTES` without a break (a sink or a dishwasher fill is shorter). The minutes run from the first flowing
+sample to the newest one; a stop, a disconnect or a gap longer than 3 poll intervals starts the count again. While a
+draw is active and the tank is under the curve in force by any amount, the decision is `track`: `released: hot water
+has been flowing for 3.5 min and the tank is 1.9 °F under target (118 °F against 119.9 °F)`. With the tank at or above
+the curve the hold stands, and its reason says so. After a draw ends, the signal carries on for 30 min (`DF.CARRY_MS`, `dhwRelease`) so the second
+pump keeps recovering the tank instead of dropping out the moment the water stops; the tank-under-the-curve condition
+still applies, so the hold returns once the tank is back. A short run (a sink) never starts the carry-over. The signal only ever adds a release: stale, disconnected, unknown, a
+failed login or a dormant poller leaves every other rule as it was, and it never causes a hold. Like every release it
+is the next Phase B cycle's tracking write, so it lands up to `POLL_SECONDS` after the draw turns active, and it reads
+the tank from the newest HBX poll. In `shadow` it changes only the record.
+
+Every change is logged with both samples' times (`[dhw-flow] flowing ON at … (the sample before it, …, was not
+flowing)`, `flowing OFF at …`), to measure how fast Streamlabs reports a draw. `/health.dhw_flow` = `{enabled, flowing,
+connected, flowing_since, last_sample_at, active, reason, flowing_min, poll_seconds, min_minutes, fail_streak,
+last_error, config_errors}`. The id token is reused until 5 min before it expires; a 401 drops it and logs in again
+once; a failed login waits 1 min, doubling to 15, before the next attempt, so a wrong password does not keep the
+Streamlabs account locked.
+
+| env | default | |
+|---|---|---|
+| `STREAMLABS_EMAIL` | unset | Streamlabs account login; unset = the poller is dormant (one log line) and the lag hold has no hot-water signal |
+| `STREAMLABS_PASSWORD` | unset | its password; needed with the email, else dormant |
+| `STREAMLABS_DHW_DEVICE_ID` | `19f7f676-d96a-4a08-a8a0-6acabb2bd83c` | the monitor on the hot-water line ("6BB Hot Water") |
+| `DHW_FLOW_POLL_SECONDS` | `30` | poll cadence, 15–300 s; a sample older than 3 of these is stale |
+| `DHW_FLOW_MIN_MINUTES` | `2` | how long flow must be seen before it counts as a draw, 0–10 min |
 
 **Modes** (`LAG_HOLD`, default `shadow`):
 
@@ -489,6 +523,11 @@ heartbeats every poll (§Phase B).
 | `PHASE_B_CAP_C` | `75` | Planner-side setpoint cap in °C (the bridge config clamp, not the reg-2027 factory 55; the Pi's live bounds stay authoritative). The floor, 45 °C, is a constant. |
 | `LAG_HOLD` | `shadow` | `off` \| `shadow` (decides and reports `/health.phase_b.lag_hold`; sends the normal value) \| `live` (sends the hold value to the lag pump). An unknown value is `shadow`. Promotion is the owner's call — see §Lag hold. |
 | `LAG_HOLD_DEPTH_F` | `8` | How far under the curve in force the held pump starts on its own (4–11 °F). |
+| `STREAMLABS_EMAIL` | unset | Streamlabs account login for the hot-water flow poller (`dhwflow.ts`); unset = dormant. See §Lag hold, Hot-water flow release. |
+| `STREAMLABS_PASSWORD` | unset | Streamlabs account password (SRP via Cognito); needed with the email. |
+| `STREAMLABS_DHW_DEVICE_ID` | `19f7f676-d96a-4a08-a8a0-6acabb2bd83c` | The Streamlabs monitor on the hot-water line. |
+| `DHW_FLOW_POLL_SECONDS` | `30` | Hot-water flow poll cadence (15–300 s). |
+| `DHW_FLOW_MIN_MINUTES` | `2` | Minutes of flow before it counts as a draw that releases the lag hold (0–10). |
 
 ### Auto-pilot, plan and hygiene
 
