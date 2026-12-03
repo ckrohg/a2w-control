@@ -56,7 +56,7 @@ import { route, tierSubject, acknowledged, Latches, PageBudget, PAGE_BUDGET_PER_
 import { BACKUP_INITIAL, evalBackupCalled, type BackupState } from "./housealarms";
 import { HousePages, R02_HISTORY_DAYS, f0 } from "./housepages";
 import {
-  PH, TREND, evaluatePump, evaluateTankFlat, stageNeverCalledVerdicts, PumpHealthWatch, parseLiveChecks, episodeKind, parseEpisodeKind, rollupDay, trend,
+  PH, TREND, evaluatePump, evaluateTankFlat, stageNeverCalledVerdicts, onePumpLosingVerdicts, PumpHealthWatch, parseLiveChecks, episodeKind, parseEpisodeKind, rollupDay, trend,
   digest, etDay, etHour, etDayStart, evaluatedChecks, pumpRetryAllowed, type Verdict, type DayRow, type TrendOut, type StoppedPump, type CheckKind,
 } from "./pumphealth";
 import { PhaseB, operativeLeadF, staleProofApplicable, staleProofNote, type OperativeLead } from "./phaseb";
@@ -979,7 +979,7 @@ let pumpHealthAt: string | null = null;
 // The restore path's invariant (restoreAlertState → alerts.retry): a re-adopted, unheard pump_* row is re-sent only once
 // the CHECK THAT OWNS IT has judged its own data since the restore — a resolved incident is then closed by that
 // judgement, not re-paged. The checks read different sources (mirror readings/span vs the HBX series for
-// stage_never_called) and go blind independently, so this is a set of checks, not one boolean: #257 made a single flag
+// stage_never_called; one_pump_losing needs both) and go blind independently, so this is a set of checks, not one boolean: #257 made a single flag
 // settable by a stage-2 verdict that needed no mirror data, which let a restart re-page an unevaluated pump_idle_draw.
 const pumpEvaluatedSinceRestore = new Set<CheckKind>();
 // shadow episodes: same outbox machinery, but the "channel" is the log line — never ntfy, never email
@@ -1036,6 +1036,12 @@ async function checkPumpHealth(): Promise<void> {
       return s ? [{ pumpId: id, label: pumpNames[id] ?? id, since: s.since }] : [];
     });
     verdicts.push(...stageNeverCalledVerdicts(STAGE_MAP.map, hbx, curves, stopped, nowS));
+    // one_pump_losing (Sun 2026-11-29, HP1 losing the tank alone while HP2 idled for lagT): every mapped stage, one
+    // verdict per stage's pump. It reads the mirror's pump states beside the HBX series, so everything is on the Pi
+    // clock: `tank` already is, the curve versions are shifted the same way. An open episode holds until the second
+    // stage is called, the tank recovers or the call ends, so the check is told whether its episode is open.
+    const curvesPi = curves.map((c) => ({ ...c, ts: c.ts - (offsetS as number) }));
+    verdicts.push(...onePumpLosingVerdicts(STAGE_MAP.map, readings, tank, curvesPi, stopped, nowPi, (id) => pumpWatch.isOpen("one_pump_losing", id)));
   }
   pumpHealthGate = null;
   pumpHealthAt = new Date().toISOString();
