@@ -62,6 +62,7 @@ import {
 import { PhaseB, operativeLeadF, staleProofApplicable, staleProofNote, type OperativeLead } from "./phaseb";
 import { parseLagHoldConfig, i1Uncovered, type LagHoldSignals } from "./laghold";
 import { DhwFlow, parseDhwFlowConfig } from "./dhwflow";
+import { TempiqFlowReader, parseDhwFlowSource } from "./dhwflow-tempiq";
 import { decayScanOnce } from "./decay";
 import { pushTankUa } from "./tank-ua-push";
 import { pushTankReheat } from "./tank-reheat-push";
@@ -283,14 +284,21 @@ else console.log("SPAN backup watch OFF (set SPAN_USERNAME to enable the element
 // is drawing, and the lag hold releases on it as soon as the tank is under the curve in force (laghold.ts dhwDraw).
 // Read-only — one GET per DHW_FLOW_POLL_SECONDS (30), nothing is written anywhere — and it only ever ADDS a release, so
 // stale or unknown changes nothing. Dormant unless STREAMLABS_EMAIL and STREAMLABS_PASSWORD are set. /health.dhw_flow.
-const DHW_FLOW_CFG = parseDhwFlowConfig(process.env);
-for (const e of DHW_FLOW_CFG.errors) console.warn(e);
-const dhwFlow = new DhwFlow(DHW_FLOW_CFG);
 
 // TempIQ push seam (§A-7, TempIQ#1480 — live 2026-07-14). Inert without the flag+token.
 const TEMPIQ_PUSH_ENABLED = process.env.TEMPIQ_PUSH_ENABLED === "1";
 const TEMPIQ_BASE_URL = process.env.TEMPIQ_BASE_URL ?? "https://tempiq.vercel.app";
 const TEMPIQ_SURFACE_TOKEN = process.env.TEMPIQ_SURFACE_TOKEN;
+// Hot-water flow source (owner 2026-12-03: no second service polls Streamlabs): DHW_FLOW_SOURCE tempiq (default with
+// TEMPIQ_SURFACE_TOKEN) reads TempIQ's /api/insights/water-flow; streamlabs keeps the direct login; off = dormant.
+const DHW_FLOW_SRC = parseDhwFlowSource(process.env);
+for (const e of DHW_FLOW_SRC.errors) console.warn(e);
+const DHW_FLOW_CFG = parseDhwFlowConfig(process.env);
+for (const e of DHW_FLOW_CFG.errors) console.warn(e);
+const dhwFlow = new DhwFlow(
+  DHW_FLOW_SRC.source === "streamlabs" ? DHW_FLOW_CFG : { ...DHW_FLOW_CFG, enabled: false },
+  DHW_FLOW_SRC.source === "tempiq" && TEMPIQ_SURFACE_TOKEN ? new TempiqFlowReader(TEMPIQ_BASE_URL, TEMPIQ_SURFACE_TOKEN) : null,
+);
 const TEMPIQ_PUSH_EVERY_MIN = Number(process.env.TEMPIQ_PUSH_EVERY_MIN ?? "5");
 const tempiq = TEMPIQ_PUSH_ENABLED && hub && TEMPIQ_SURFACE_TOKEN
   ? new TempiqPusher(hub, TEMPIQ_BASE_URL, TEMPIQ_SURFACE_TOKEN)

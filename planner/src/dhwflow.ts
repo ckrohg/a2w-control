@@ -19,6 +19,7 @@
  * is shorter. Stale, disconnected, unknown, a failed login, a changed API ⇒ NOT active: this signal only ever ADDS a
  * release, so it is never the reason anything else is blocked. Dormant (one log line) unless STREAMLABS_EMAIL is set.
  */
+import { sampleIntervalSeconds, type TempiqFlowReader } from "./dhwflow-tempiq";
 import { AuthenticationDetails, CognitoUser, CognitoUserPool, type CognitoUserSession } from "amazon-cognito-identity-js";
 
 // Public identifiers of the Streamlabs app's user pool (not secrets).
@@ -198,9 +199,19 @@ export class DhwFlow {
   private busy = false;
   private started = false;
 
-  constructor(private readonly cfg: DhwFlowConfig) {}
+  /**
+   * `tempiq` given = the TempIQ source (dhwflow-tempiq.ts, the default in production): samples come from TempIQ's
+   * /api/insights/water-flow at the meter's own time, and freshness / run continuation use its ~60 s cadence. Absent =
+   * the direct Streamlabs path below.
+   */
+  constructor(private readonly cfg: DhwFlowConfig, private readonly tempiq: TempiqFlowReader | null = null) {}
 
-  get enabled(): boolean { return this.cfg.enabled; }
+  get enabled(): boolean { return this.tempiq != null || this.cfg.enabled; }
+
+  /** the cadence freshness and run continuation are judged by: max(poll, 60 s) for TempIQ, the poll for Streamlabs */
+  private get judge(): { pollSeconds: number; minMinutes: number } {
+    return { pollSeconds: this.tempiq ? sampleIntervalSeconds("tempiq", this.cfg.pollSeconds) : this.cfg.pollSeconds, minMinutes: this.cfg.minMinutes };
+  }
 
   /** The clock — overridable so dhwflow.test.ts can walk a scripted sequence. */
   protected now(): number { return Date.now(); }
@@ -295,7 +306,8 @@ export class DhwFlow {
 
   /** Poll once. Never throws: a failed read leaves the last sample to go stale, and stale is "not active". */
   async tick(): Promise<void> {
-    if (!this.cfg.enabled || this.busy) return;
+    if (!this.enabled || this.busy) return;
+    if (this.tempiq) return this.tickTempiq();
     this.busy = true;
     this.failBody = null;
     try {
@@ -317,22 +329,40 @@ export class DhwFlow {
     }
   }
 
+  /** One TempIQ poll: applies a NEW reading at its own time (sampledAt); a repeat or a failure changes nothing. */
+  private async tickTempiq(): Promise<void> {
+    this.busy = true;
+    try {
+      const pollMs = this.now();
+      const sample = await this.tempiq!.poll(pollMs);
+      if (!sample) return;
+      const prev = this.state;
+      this.state = applySample(prev, { flowing: sample.flowing, connected: sample.connected }, sample.atMs, this.judge.pollSeconds, this.cfg.minMinutes);
+      if (this.state.flowing !== prev.flowing || prev.lastSampleMs == null) console.log(`[dhw-flow] (polled at ${iso(pollMs)}, sample ${Math.round((pollMs - sample.atMs) / 1000)} s old)`);
+      this.note(prev, this.state);
+    } catch (e) {
+      console.warn(`[dhw-flow] TempIQ poll failed: ${(e as Error).message}`); // poll() never throws; belt and braces
+    } finally {
+      this.busy = false;
+    }
+  }
+
   /** The lag hold's signal right now (laghold.ts dhwDraw). */
   draw(nowMs: number = this.now()): DhwDraw {
-    return dhwDrawActive(this.state, nowMs, this.cfg);
+    return dhwDrawActive(this.state, nowMs, this.judge);
   }
 
   /** the lag hold's signal: a live draw, or one that ended within DF.CARRY_MS (dhwRelease) */
   release(nowMs: number = this.now()): DhwDraw {
-    return dhwRelease(this.state, nowMs, this.cfg);
+    return dhwRelease(this.state, nowMs, this.judge);
   }
 
   /** /health.dhw_flow */
   status(nowMs: number = this.now()): Record<string, unknown> {
     const s = this.state;
-    const d: DhwDraw = this.cfg.enabled ? this.draw(nowMs) : { active: false, reason: "dormant: STREAMLABS_EMAIL / STREAMLABS_PASSWORD not set", flowing_min: null };
+    const d: DhwDraw = this.enabled ? this.draw(nowMs) : { active: false, reason: "dormant: STREAMLABS_EMAIL / STREAMLABS_PASSWORD not set", flowing_min: null };
     return {
-      enabled: this.cfg.enabled,
+      enabled: this.enabled,
       flowing: s.flowing, connected: s.connected,
       flowing_since: s.flowSinceMs == null ? null : iso(s.flowSinceMs),
       last_sample_at: s.lastSampleMs == null ? null : iso(s.lastSampleMs),
@@ -344,7 +374,8 @@ export class DhwFlow {
       // what the lag hold actually reads: the live draw, or one that ended within carry_min (dhwRelease)
       last_draw_ended_at: s.drawEndMs == null ? null : iso(s.drawEndMs),
       carry_min: DF.CARRY_MS / 60_000,
-      release_active: this.cfg.enabled ? this.release(nowMs).active : false,
+      release_active: this.enabled ? this.release(nowMs).active : false,
+      ...(this.tempiq ? { source: "tempiq", ...this.tempiq.status(nowMs) } : {}),
     };
   }
 
@@ -352,6 +383,12 @@ export class DhwFlow {
   start(): void {
     if (this.started) return;
     this.started = true;
+    if (this.tempiq) {
+      console.log(`[dhw-flow] ON — TempIQ /api/insights/water-flow every ${this.cfg.pollSeconds} s (judged at ${this.judge.pollSeconds} s); a draw is flow seen for ${this.cfg.minMinutes} min or more`);
+      void this.tick();
+      setInterval(() => void this.tick(), this.cfg.pollSeconds * 1000);
+      return;
+    }
     if (!this.cfg.enabled) {
       console.log("[dhw-flow] dormant — set STREAMLABS_EMAIL and STREAMLABS_PASSWORD to release the lag hold on hot-water flow");
       return;
