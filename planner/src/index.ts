@@ -297,7 +297,7 @@ const DHW_FLOW_CFG = parseDhwFlowConfig(process.env);
 for (const e of DHW_FLOW_CFG.errors) console.warn(e);
 const dhwFlow = new DhwFlow(
   DHW_FLOW_SRC.source === "streamlabs" ? DHW_FLOW_CFG : { ...DHW_FLOW_CFG, enabled: false },
-  DHW_FLOW_SRC.source === "tempiq" && TEMPIQ_SURFACE_TOKEN ? new TempiqFlowReader(TEMPIQ_BASE_URL, TEMPIQ_SURFACE_TOKEN) : null,
+  DHW_FLOW_SRC.source === "tempiq" && TEMPIQ_SURFACE_TOKEN ? new TempiqFlowReader(TEMPIQ_BASE_URL, TEMPIQ_SURFACE_TOKEN, DHW_FLOW_CFG.deviceId) : null,
 );
 const TEMPIQ_PUSH_EVERY_MIN = Number(process.env.TEMPIQ_PUSH_EVERY_MIN ?? "5");
 const tempiq = TEMPIQ_PUSH_ENABLED && hub && TEMPIQ_SURFACE_TOKEN

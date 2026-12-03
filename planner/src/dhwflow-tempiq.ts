@@ -99,8 +99,10 @@ export class WaterFlowHttpError extends Error {
 }
 
 /** GET {baseUrl}/api/insights/water-flow with the insights bearer (the same seam as demand.ts's /zones and /calls). */
-export async function fetchWaterFlow(baseUrl: string, token: string): Promise<WaterFlowReading> {
-  const res = await fetch(`${baseUrl}/api/insights/water-flow`, {
+export async function fetchWaterFlow(baseUrl: string, token: string, deviceId: string | null = null): Promise<WaterFlowReading> {
+  // TempIQ names the meter by its serial ("6 BB - 194605097MX02"), so the default /hot water/ pick finds nothing: name the device
+  const q = deviceId ? `?device=${encodeURIComponent(deviceId)}` : "";
+  const res = await fetch(`${baseUrl}/api/insights/water-flow${q}`, {
     headers: { Authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(TF.TIMEOUT_MS),
   });
@@ -137,11 +139,13 @@ export class TempiqFlowReader {
   constructor(
     private readonly baseUrl: string,
     private readonly token: string,
+    /** the Streamlabs device id TempIQ is asked for (STREAMLABS_DHW_DEVICE_ID); null = TempIQ's default pick */
+    private readonly deviceId: string | null = null,
   ) {}
 
   /** The HTTP call — protected so a test can script the answers without the network. */
   protected fetchReading(): Promise<WaterFlowReading> {
-    return fetchWaterFlow(this.baseUrl, this.token);
+    return fetchWaterFlow(this.baseUrl, this.token, this.deviceId);
   }
 
   /** One poll at `nowMs`: a NEW sample, stamped with its own time, or null. Never throws. */

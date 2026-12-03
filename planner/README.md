@@ -217,7 +217,7 @@ poll.
 | hold floor | 45 °C | Phase B never sends below it |
 
 **Hot-water flow release (`dhwflow.ts`).** **Source (owner 2026-12-03: no second service polls Streamlabs):** `DHW_FLOW_SOURCE=tempiq` (the default when
-`TEMPIQ_SURFACE_TOKEN` is set) reads TempIQ's `GET /api/insights/water-flow` (`dhwflow-tempiq.ts`), which TempIQ's worker
+`TEMPIQ_SURFACE_TOKEN` is set) reads TempIQ's `GET /api/insights/water-flow?device=<STREAMLABS_DHW_DEVICE_ID>` (`dhwflow-tempiq.ts`; TempIQ names the meter by its serial, so it is asked for by device id), which TempIQ's worker
 refreshes from Streamlabs about once a minute; each new reading is applied at its own `sampledAt`, a repeat is ignored,
 and freshness / run continuation are judged at max(poll, 60 s), so a reading is stale after 180 s. 401/403/404 back off
 1 → 15 min. `DHW_FLOW_SOURCE=streamlabs` keeps the direct login described next; `off` is dormant. A shower must never go cold, so a hot-water draw does not wait for the trend
