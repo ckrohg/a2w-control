@@ -295,8 +295,12 @@ const DHW_FLOW_SRC = parseDhwFlowSource(process.env);
 for (const e of DHW_FLOW_SRC.errors) console.warn(e);
 const DHW_FLOW_CFG = parseDhwFlowConfig(process.env);
 for (const e of DHW_FLOW_CFG.errors) console.warn(e);
+// TempIQ writes a flow row within ~15 s of a change (its fast flow watch), so the TempIQ source polls every 15 s
+// unless DHW_FLOW_POLL_SECONDS says otherwise (4 reads/min of TempIQ's 60/min insights budget).
+const DHW_FLOW_CFG_EFF = DHW_FLOW_SRC.source === "tempiq" && !process.env.DHW_FLOW_POLL_SECONDS?.trim()
+  ? { ...DHW_FLOW_CFG, pollSeconds: 15 } : DHW_FLOW_CFG;
 const dhwFlow = new DhwFlow(
-  DHW_FLOW_SRC.source === "streamlabs" ? DHW_FLOW_CFG : { ...DHW_FLOW_CFG, enabled: false },
+  DHW_FLOW_SRC.source === "streamlabs" ? DHW_FLOW_CFG_EFF : { ...DHW_FLOW_CFG_EFF, enabled: false },
   DHW_FLOW_SRC.source === "tempiq" && TEMPIQ_SURFACE_TOKEN ? new TempiqFlowReader(TEMPIQ_BASE_URL, TEMPIQ_SURFACE_TOKEN, DHW_FLOW_CFG.deviceId) : null,
 );
 const TEMPIQ_PUSH_EVERY_MIN = Number(process.env.TEMPIQ_PUSH_EVERY_MIN ?? "5");
