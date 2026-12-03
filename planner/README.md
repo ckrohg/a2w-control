@@ -249,7 +249,7 @@ Streamlabs account locked.
 | `STREAMLABS_EMAIL` | unset | Streamlabs account login; unset = the poller is dormant (one log line) and the lag hold has no hot-water signal |
 | `STREAMLABS_PASSWORD` | unset | its password; needed with the email, else dormant |
 | `STREAMLABS_DHW_DEVICE_ID` | `19f7f676-d96a-4a08-a8a0-6acabb2bd83c` | the monitor on the hot-water line ("6BB Hot Water") |
-| `DHW_FLOW_POLL_SECONDS` | `30` | poll cadence, 15–300 s; a sample older than 3 of these is stale |
+| `DHW_FLOW_POLL_SECONDS` | `30` (`15` with the TempIQ source) | poll cadence, 15–300 s; a sample older than 3 of these (3 × 60 s for TempIQ) is stale |
 | `DHW_FLOW_MIN_MINUTES` | `2` | how long flow must be seen before it counts as a draw, 0–10 min |
 
 **Modes** (`LAG_HOLD`, default `shadow`):
