@@ -61,6 +61,7 @@ import {
 } from "./pumphealth";
 import { PhaseB, operativeLeadF, staleProofApplicable, staleProofNote, type OperativeLead } from "./phaseb";
 import { parseLagHoldConfig, i1Uncovered, type LagHoldSignals } from "./laghold";
+import { DhwFlow, parseDhwFlowConfig } from "./dhwflow";
 import { decayScanOnce } from "./decay";
 import { pushTankUa } from "./tank-ua-push";
 import { pushTankReheat } from "./tank-reheat-push";
@@ -277,6 +278,14 @@ const spanWatch = SPAN_USERNAME
   : null;
 if (spanWatch) console.log(`SPAN backup watch ON — circuit "${SPAN_BACKUP_CIRCUIT}", alarm >${SPAN_BACKUP_ALARM_KWH} kWh in 60 min; pump-energy circuits "${SPAN_PUMP_CIRCUITS}" → span_energy, every ${SPAN_POLL_SECONDS}s`);
 else console.log("SPAN backup watch OFF (set SPAN_USERNAME to enable the element power alarm)");
+
+// HOT-WATER FLOW (dhwflow.ts, owner 2026-12-03): the Streamlabs monitor on the house hot-water line says when a shower
+// is drawing, and the lag hold releases on it as soon as the tank is under the curve in force (laghold.ts dhwDraw).
+// Read-only — one GET per DHW_FLOW_POLL_SECONDS (30), nothing is written anywhere — and it only ever ADDS a release, so
+// stale or unknown changes nothing. Dormant unless STREAMLABS_EMAIL and STREAMLABS_PASSWORD are set. /health.dhw_flow.
+const DHW_FLOW_CFG = parseDhwFlowConfig(process.env);
+for (const e of DHW_FLOW_CFG.errors) console.warn(e);
+const dhwFlow = new DhwFlow(DHW_FLOW_CFG);
 
 // TempIQ push seam (§A-7, TempIQ#1480 — live 2026-07-14). Inert without the flag+token.
 const TEMPIQ_PUSH_ENABLED = process.env.TEMPIQ_PUSH_ENABLED === "1";
@@ -1298,6 +1307,8 @@ async function genEpisode(key: "lockout" | "shed", on: boolean, title = "", body
  * the top of THIS poll (no extra hub traffic; an older one is not this poll's and counts as unknown), the stage watch's
  * open episodes, and one_pump_losing per pump. That check runs after the poll (checkPumpHealth), so its state here is
  * the previous tick's: a hold is released on the Phase B cycle after the episode opens. Unknown anything ⇒ track.
+ * dhwDraw is the hot-water flow poller's verdict as of now (dhwflow.ts; null while it is dormant): it can only add a
+ * release, and it is read here once per Phase B cycle, so a draw releases the hold on the cycle after it turns active.
  */
 async function lagHoldSignals(): Promise<LagHoldSignals> {
   const nowMs = Date.now();
@@ -1317,6 +1328,7 @@ async function lagHoldSignals(): Promise<LagHoldSignals> {
       : null,
     pumpsBlind: blind,
     losing: Object.values(STAGE_MAP.map).filter((id) => pumpWatch.isOpen("one_pump_losing", id) || checks[id]?.one_pump_losing?.state === "tripped"),
+    dhwDraw: dhwFlow.enabled ? dhwFlow.release(nowMs) : null,
   };
 }
 
@@ -2799,6 +2811,10 @@ async function main(): Promise<void> {
             // so treat it as a ceiling, not a promise.
             thermal: thermalStatus(),
             storm: stormStatus(),
+            // HOT-WATER FLOW (dhwflow.ts): the Streamlabs monitor's newest sample (flowing, connected, flowing_since,
+            // last_sample_at) and what the lag hold is told (active + reason: fresh, connected and flowing for
+            // min_minutes). enabled false = dormant. A release it causes reads at phase_b.lag_hold.release.
+            dhw_flow: dhwFlow.status(),
             // I8 thermal hygiene — runtime ground truth for go-live verification. auto_sanitize=true
             // means checkI8 owns the soak (shadow boost stood down); effective_interval_h reflects the
             // current season; last_satisfied=true confirms the coil's potable slug was pasteurized.
@@ -3119,6 +3135,9 @@ async function main(): Promise<void> {
     void spanWatch.tick().catch((e) => console.error("spanwatch failed:", (e as Error).message));
     setInterval(() => void spanWatch.tick().catch((e) => console.error("spanwatch failed:", (e as Error).message)), SPAN_POLL_SECONDS * 1000);
   }
+  // Hot-water flow for the lag hold (dhwflow.ts) on its own cadence (default 30 s), so a draw is seen well inside one
+  // 5-min poll. Read-only; one log line and nothing else when STREAMLABS_EMAIL is not set.
+  dhwFlow.start();
 
   await track(activeLoops, loop());
   setInterval(() => { if (!shuttingDown) void track(activeLoops, loop()); }, POLL_SECONDS * 1000);
