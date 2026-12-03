@@ -216,7 +216,11 @@ poll.
 | HBX freshness | 450 s | an older reading, or a longer gap between polls, is unknown |
 | hold floor | 45 °C | Phase B never sends below it |
 
-**Hot-water flow release (`dhwflow.ts`).** A shower must never go cold, so a hot-water draw does not wait for the trend
+**Hot-water flow release (`dhwflow.ts`).** **Source (owner 2026-12-03: no second service polls Streamlabs):** `DHW_FLOW_SOURCE=tempiq` (the default when
+`TEMPIQ_SURFACE_TOKEN` is set) reads TempIQ's `GET /api/insights/water-flow` (`dhwflow-tempiq.ts`), which TempIQ's worker
+refreshes from Streamlabs about once a minute; each new reading is applied at its own `sampledAt`, a repeat is ignored,
+and freshness / run continuation are judged at max(poll, 60 s), so a reading is stale after 180 s. 401/403/404 back off
+1 → 15 min. `DHW_FLOW_SOURCE=streamlabs` keeps the direct login described next; `off` is dormant. A shower must never go cold, so a hot-water draw does not wait for the trend
 rules that a zone call or a standby loss waits for. A Streamlabs Monitor on the house hot-water line ("6BB Hot Water",
 reports flow above 0.5 gpm) is read from the Streamlabs cloud every `DHW_FLOW_POLL_SECONDS`: a Cognito SRP login, as
 `spanwatch.ts` does for SPAN, then one read-only `GET /devices/{id}` for `flowing` and `connected`. A draw is **active**
@@ -241,6 +245,7 @@ Streamlabs account locked.
 
 | env | default | |
 |---|---|---|
+| `DHW_FLOW_SOURCE` | `tempiq` with `TEMPIQ_SURFACE_TOKEN`, else `off` | `tempiq` \| `streamlabs` \| `off` |
 | `STREAMLABS_EMAIL` | unset | Streamlabs account login; unset = the poller is dormant (one log line) and the lag hold has no hot-water signal |
 | `STREAMLABS_PASSWORD` | unset | its password; needed with the email, else dormant |
 | `STREAMLABS_DHW_DEVICE_ID` | `19f7f676-d96a-4a08-a8a0-6acabb2bd83c` | the monitor on the hot-water line ("6BB Hot Water") |
