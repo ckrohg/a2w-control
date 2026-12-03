@@ -337,7 +337,10 @@ export class DhwFlow {
       const sample = await this.tempiq!.poll(pollMs);
       if (!sample) return;
       const prev = this.state;
-      this.state = applySample(prev, { flowing: sample.flowing, connected: sample.connected }, sample.atMs, this.judge.pollSeconds, this.cfg.minMinutes);
+      // TempIQ does not store Streamlabs' `connected` flag (always null), so a fresh TempIQ reading counts as connected:
+      // the freshness bound (3 × 60 s from sampledAt) is the check here. An explicit false is still honoured.
+      const connected = sample.connected === false ? false : true;
+      this.state = applySample(prev, { flowing: sample.flowing, connected }, sample.atMs, this.judge.pollSeconds, this.cfg.minMinutes);
       if (this.state.flowing !== prev.flowing || prev.lastSampleMs == null) console.log(`[dhw-flow] (polled at ${iso(pollMs)}, sample ${Math.round((pollMs - sample.atMs) / 1000)} s old)`);
       this.note(prev, this.state);
     } catch (e) {

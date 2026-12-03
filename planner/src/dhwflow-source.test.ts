@@ -51,6 +51,19 @@ class Flow extends DhwFlow {
     assert.equal(st.device_name, "6BB Hot Water");
     assert.equal(st.sample_age_s, 15);
     assert.equal(st.enabled, true);
+    // TempIQ never sends `connected` (null): a fresh reading still counts, so a draw can be active
+    {
+      const r2 = new FakeReader();
+      const g = new Flow(parseDhwFlowConfig({}), r2);
+      for (let k = 0; k <= 3; k++) {
+        r2.answer = { flowing: k > 0, sampledAt: iso(s(60 * k)), connected: null };
+        g.nowMs = s(60 * k + 10); await g.tick();
+      }
+      assert.equal(g.draw(s(190)).active, true, "connected null from TempIQ is not 'unknown'");
+      r2.answer = { flowing: true, sampledAt: iso(s(240)), connected: false };
+      g.nowMs = s(250); await g.tick();
+      assert.equal(g.draw(s(250)).active, false, "an explicit false still blocks");
+    }
     // dormant without a source
     assert.equal(new Flow(parseDhwFlowConfig({})).enabled, false);
   } finally { console.log = L; }
