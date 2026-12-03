@@ -16,9 +16,11 @@
  * Run from planner/:  LOCAL_DATABASE_URL=postgres://localhost:5432/a2w_local npx tsx ../scripts/laghold-replay.ts [--csv <path>]
  *   env REPLAY_LAGT_MIN (5) the hypothetical HBX lagT · REPLAY_DAYS (42) back from the newest slx_readings row ·
  *       REPLAY_TARGET slx (default: tank_target_f, as backup-gate-replay.ts) | curve (the curve in force at the poll's
- *       outdoor, what phaseb.ts hands decideLagHold) · LAG_HOLD_DEPTH_F / STAGE_PUMP_MAP (same parsers as index.ts) ·
+ *       outdoor, what phaseb.ts hands decideLagHold) · LAG_HOLD_DEPTH_F / LAG_HOLD_STUCK_UNDER_F (3) /
+ *       LAG_HOLD_STUCK_UNDER_MIN (20) / STAGE_PUMP_MAP (same parsers as index.ts) ·
  *       REPLAY_FOCUS_FROM / REPLAY_FOCUS_TO (ISO instants with an offset) move section 3 ·
- *       REPLAY_POLL_WINDOW_MIN (45, index.ts lagHoldSignals) the minutes of HBX polls decideLagHold is handed
+ *       REPLAY_POLL_WINDOW_MIN (180 = laghold.ts LH.POLL_WINDOW_MIN, what index.ts lagHoldSignals reads; 45 replays
+ *       the planner before the window was widened) the minutes of HBX polls decideLagHold is handed
  *   --csv <path> writes one row per poll: the lag pump's decision and why
  */
 import { writeFileSync } from "node:fs";
@@ -48,13 +50,15 @@ if (!Number.isFinite(FOCUS_FROM) || !Number.isFinite(FOCUS_TO) || FOCUS_TO <= FO
 const csvAt = process.argv.indexOf("--csv");
 const CSV = csvAt > 0 ? process.argv[csvAt + 1] : null;
 if (csvAt > 0 && !CSV) die("--csv needs a path");
-const depth = parseLagHoldConfig({ LAG_HOLD_DEPTH_F: process.env.LAG_HOLD_DEPTH_F });
+// the thresholds, through the planner's own parser (the mode is not read: the replay always decides)
+const cfg = parseLagHoldConfig({ LAG_HOLD_DEPTH_F: process.env.LAG_HOLD_DEPTH_F, LAG_HOLD_STUCK_UNDER_F: process.env.LAG_HOLD_STUCK_UNDER_F,
+  LAG_HOLD_STUCK_UNDER_MIN: process.env.LAG_HOLD_STUCK_UNDER_MIN });
 const stageMap = parseStagePumpMap(process.env.STAGE_PUMP_MAP);
-for (const e of [...depth.errors, ...(stageMap.error ? [stageMap.error] : [])]) console.warn(e);
+for (const e of [...cfg.errors, ...(stageMap.error ? [stageMap.error] : [])]) console.warn(e);
 if (Object.keys(stageMap.map).length !== 2) die("the replay needs exactly two mapped stages (STAGE_PUMP_MAP)");
 
-/** the windows one_pump_losing and the stage watch read back before the first reported poll */
-const WARMUP_S = 3 * 3600;
+/** the windows one_pump_losing, the stage watch and decideLagHold (its poll window, plus a poll of slack) read back before the first reported poll */
+const WARMUP_S = Math.max(3 * 3600, POLL_WINDOW * 60 + 600);
 /** phaseb.ts currentPlanLead reads store.recentPlans(6): the newest plan of the last 6 h */
 const PLAN_MAX_AGE_MS = 6 * 3_600_000;
 const num = (v: unknown): number | null => (v == null ? null : Number.isFinite(Number(v)) ? Number(v) : null);
@@ -122,8 +126,10 @@ async function main(): Promise<void> {
 
   const mode = TARGET as "slx" | "curve";
   const res = replay({ slx, readings, curves, excursionAt },
-    { lagTMin: LAGT_MIN, depthF: depth.depthF, stageMap: stageMap.map, target: mode, fromS, pollWindowMin: POLL_WINDOW, trackC: (f) => computeTracking(f, ["lag"])[0].value_c });
-  console.log(report(res, { lagTMin: LAGT_MIN, depthF: depth.depthF, target: mode, stageMap: stageMap.map, pollWindowMin: POLL_WINDOW, focusFromS: FOCUS_FROM, focusToS: FOCUS_TO, notes }).join("\n"));
+    { lagTMin: LAGT_MIN, depthF: cfg.depthF, stuckUnderF: cfg.stuckUnderF, stuckUnderMin: cfg.stuckUnderMin, stageMap: stageMap.map, target: mode, fromS, pollWindowMin: POLL_WINDOW,
+      trackC: (f) => computeTracking(f, ["lag"])[0].value_c });
+  console.log(report(res, { lagTMin: LAGT_MIN, depthF: cfg.depthF, stuckUnderF: cfg.stuckUnderF, stuckUnderMin: cfg.stuckUnderMin, target: mode, stageMap: stageMap.map, pollWindowMin: POLL_WINDOW,
+    focusFromS: FOCUS_FROM, focusToS: FOCUS_TO, notes }).join("\n"));
   if (CSV) { writeFileSync(CSV, toCsv(res.polls)); console.log(`\nwrote ${res.polls.length} polls to ${CSV}`); }
 
   await (store as unknown as { pool: { end: () => Promise<void> } }).pool.end().catch(() => {});

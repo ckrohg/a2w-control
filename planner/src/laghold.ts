@@ -16,19 +16,34 @@
  *
  * HOLD only the pump on a stage that is NOT the current lead, and only while the lead pump is healthy and engaged
  * (heating or defrost). The lead is the one mapped stage called at the newest HBX poll; with more than one called, the
- * stage that was called alone most recently in this unbroken call (HBX rotation lets either stage lead).
+ * stage that was called alone most recently in this unbroken call (HBX rotation lets either stage lead). The caller
+ * hands in the last POLL_WINDOW_MIN (180 min) of polls, so the poll that shows the lead alone is still there on a long
+ * two-stage call; with 45 min the lead was lost once both relays had been closed that long (2026-10-17 21:40 in the
+ * replay). Both relays closed for longer than the window is still "not known" ⇒ track.
  *   hold °C = ceil(°C of (target − depth + RESTART_DIFF_F)), never below MIN_C (Phase B's 45 °C floor), never above the
  *   tracking setpoint. Rounded UP: the held pump then starts at a dip no deeper than `depth`. Not below tracking →
  *   there is nothing to hold, and the pump tracks.
  * TRACK (release) at once when: an owner boost, an identification probe or an excursion block (DHW pre-boost, sanitize,
  * bank, storm) is in force; the lead pump is faulted, offline, switched off by a person (#212), has a stage episode
  * open, or is not engaged; one_pump_losing is tripped or open for the lead pump; the tank is ≥ DEEP_DEFICIT_F under the
- * curve in force on two consecutive polls; or anything needed is stale or unknown (HBX reading older than MAX_SLX_GAP_S,
- * relays or tank missing, which stage leads not known, curve unknown, hub state unverifiable). Unknown ⇒ track: every
- * failure adds heat. Beyond this module the same holds: a planner, hub or cloud that dies lets the Pi's lease revert
- * the pump to its 52 °C baseline, and a Pi that dies leaves a held pump that still starts on its own thermostat.
- * one_pump_losing's own blindness is NOT a release: what blinds it (HBX series, curve) blinds this decision directly,
- * and its mirror pump readings are replaced here by the hub's live frame.
+ * curve in force on two consecutive polls; the tank is stuck under (below); or anything needed is stale or unknown (HBX
+ * reading older than MAX_SLX_GAP_S, relays or tank missing, which stage leads not known, curve unknown, hub state
+ * unverifiable). Unknown ⇒ track: every failure adds heat. Beyond this module the same holds: a planner, hub or cloud
+ * that dies lets the Pi's lease revert the pump to its 52 °C baseline, and a Pi that dies leaves a held pump that still
+ * starts on its own thermostat. one_pump_losing's own blindness is NOT a release: what blinds it (HBX series, curve)
+ * blinds this decision directly, and its mirror pump readings are replaced here by the hub's live frame.
+ *
+ * STUCK UNDER (stuck_under; owner 2026-12-03: the tank must never sit below target for ~30 min without both pumps). The
+ * replay at lagT 5 found calls where the held pump waited 30–40 min with the tank 6–8 °F under target: above its own
+ * start (hold − 9 °F) and above the 12 °F deep deficit, so nothing released it. The time cap: the tank MORE than
+ * stuckUnderF (LAG_HOLD_STUCK_UNDER_F, 3 °F = the HBX's ±2 °F band + 1) under the curve in force at every poll of the
+ * last stuckUnderMin (LAG_HOLD_STUCK_UNDER_MIN, 20 min) of this call ⇒ track. It reads the deep-deficit rule's tank,
+ * target and subtraction: today's target against each poll's tank. The run goes back from the newest poll and is ended
+ * only by evidence: a poll with no stage called (the call began after it) or a tank reading back within stuckUnderF.
+ * A poll without a tank reading or without relays, and a hole in the series, do not end it; and when the polls on hand
+ * stop before either is found (a long outage, a new database), where the run began is unknown ⇒ track. Missing data
+ * never delays this release. 20 min on the polls + up to one poll before the first reading + one cycle to write is the
+ * owner's ~30. Checked after the deep deficit and before the hot-water draw.
  *
  * HOT WATER FLOWING (dhwDraw, from dhwflow.ts; owner 2026-12-03: a shower must never go cold). Checked LAST of the
  * releases, after every one above and before the hold: while a hot-water draw is active and the tank is under the curve
@@ -49,6 +64,23 @@ export const LH = {
   DEEP_DEFICIT_F: 12,
   /** … on this many consecutive HBX polls (the code reads the newest poll and the one before it) */
   DEEP_POLLS: 2,
+  /** LAG_HOLD_STUCK_UNDER_F default: release when the tank has been MORE than this far under the curve in force … */
+  STUCK_UNDER_F: 3,
+  STUCK_UNDER_F_LO: 1,
+  /** below DEEP_DEFICIT_F: from 12 °F the deep-deficit rule has already released on the second poll */
+  STUCK_UNDER_F_HI: 11,
+  /** LAG_HOLD_STUCK_UNDER_MIN default: … at every poll of this many minutes of one call */
+  STUCK_UNDER_MIN: 20,
+  /** two poll periods: like every release here, never a single poll */
+  STUCK_UNDER_MIN_LO: 10,
+  STUCK_UNDER_MIN_HI: 60,
+  /** a 5-min poll lands a few seconds either side of the mark (pumphealth's ONE_PUMP_POLL_SLACK_S) */
+  POLL_SLACK_S: 60,
+  /**
+   * The minutes of HBX polls a decision is handed (index.ts lagHoldSignals; the replay's default). It bounds how long
+   * both relays may be closed with the lead still known, and must cover STUCK_UNDER_MIN_HI. ~37 rows of slx_readings.
+   */
+  POLL_WINDOW_MIN: 180,
   /** an HBX reading older than this, or a gap longer than this between polls, is stale (pumphealth's MAX_SLX_GAP_S) */
   MAX_SLX_GAP_S: 450,
   /** Phase B never sends below this (phaseb.ts FLOOR_C; the Pi's unattended floor) */
@@ -59,31 +91,39 @@ export const LH = {
 
 export type LagHoldMode = "off" | "shadow" | "live";
 
+export interface LagHoldConfig { mode: LagHoldMode; depthF: number; stuckUnderF: number; stuckUnderMin: number; errors: string[] }
+
 /**
- * LAG_HOLD (off | shadow | live; default shadow — live is the owner's call) and LAG_HOLD_DEPTH_F (4–11, default 8).
+ * LAG_HOLD (off | shadow | live; default shadow — live is the owner's call), LAG_HOLD_DEPTH_F (4–11, default 8) and the
+ * stuck-under release: LAG_HOLD_STUCK_UNDER_F (1–11 °F, default 3) and LAG_HOLD_STUCK_UNDER_MIN (10–60 min, default 20).
  * An invalid value falls back to its default, with the reason. An unknown mode is shadow, never live.
  */
-export function parseLagHoldConfig(env: Record<string, string | undefined>): { mode: LagHoldMode; depthF: number; errors: string[] } {
+export function parseLagHoldConfig(env: Record<string, string | undefined>): LagHoldConfig {
   const errors: string[] = [];
   const raw = (env.LAG_HOLD ?? "").trim().toLowerCase();
   let mode: LagHoldMode = "shadow";
   if (raw === "off" || raw === "0") mode = "off";
   else if (raw === "live") mode = "live";
   else if (raw !== "" && raw !== "shadow") errors.push(`LAG_HOLD=${JSON.stringify(env.LAG_HOLD)} ignored — shadow`);
-  let depthF: number = LH.DEPTH_F;
-  const d = env.LAG_HOLD_DEPTH_F;
-  if (d != null && d.trim() !== "") {
-    const n = Number(d);
-    if (!Number.isFinite(n) || n < LH.DEPTH_MIN_F || n > LH.DEPTH_MAX_F) {
-      errors.push(`LAG_HOLD_DEPTH_F=${JSON.stringify(d)} ignored (must be ${LH.DEPTH_MIN_F}–${LH.DEPTH_MAX_F}) — ${LH.DEPTH_F}`);
-    } else depthF = n;
-  }
-  return { mode, depthF, errors };
+  const num = (name: string, dflt: number, lo: number, hi: number): number => {
+    const v = env[name];
+    if (v == null || v.trim() === "") return dflt;
+    const n = Number(v);
+    if (Number.isFinite(n) && n >= lo && n <= hi) return n;
+    errors.push(`${name}=${JSON.stringify(v)} ignored (must be ${lo}–${hi}) — ${dflt}`);
+    return dflt;
+  };
+  const depthF = num("LAG_HOLD_DEPTH_F", LH.DEPTH_F, LH.DEPTH_MIN_F, LH.DEPTH_MAX_F);
+  const stuckUnderF = num("LAG_HOLD_STUCK_UNDER_F", LH.STUCK_UNDER_F, LH.STUCK_UNDER_F_LO, LH.STUCK_UNDER_F_HI);
+  const stuckUnderMin = num("LAG_HOLD_STUCK_UNDER_MIN", LH.STUCK_UNDER_MIN, LH.STUCK_UNDER_MIN_LO, LH.STUCK_UNDER_MIN_HI);
+  return { mode, depthF, stuckUnderF, stuckUnderMin, errors };
 }
 
 const fToC = (f: number) => ((f - 32) * 5) / 9;
 const cToF = (c: number) => (c * 9) / 5 + 32;
 const r1 = (v: number) => Math.round(v * 10) / 10;
+/** float noise: 119.9 − 116.9 is 3.0000000000000142, and exactly 3 °F under is not "more than 3" */
+const EPS = 1e-9;
 
 /**
  * The hold setpoint in whole °C for a curve-in-force target: the smallest whole °C at or above
@@ -113,7 +153,7 @@ export interface LagHoldPump {
 export interface LagHoldSignals {
   /** STAGE_PUMP_MAP: HBX stage number → hub pump id */
   stageMap: Record<string, string>;
-  /** the HBX polls of the last half hour or more, ascending */
+  /** the HBX polls of the last LH.POLL_WINDOW_MIN, ascending: which stage leads, the deep deficit, the stuck-under run */
   polls: LagHoldPoll[];
   /** the hub's live pumps, or null when the frame cannot stand in for them (`pumpsBlind` says why) */
   pumps: LagHoldPump[] | null;
@@ -137,6 +177,9 @@ export interface LagHoldInput extends LagHoldSignals {
   /** an owner boost, an identification probe or an excursion block in force (what it is), else null */
   excursion: string | null;
   depthF?: number;
+  /** the stuck-under release (LAG_HOLD_STUCK_UNDER_F / _MIN); absent or not a number = LH's defaults */
+  stuckUnderF?: number;
+  stuckUnderMin?: number;
 }
 export interface LagHoldPumpDecision { decision: "track" | "hold"; reason: string; would_send_c: number }
 export interface LagHoldDecision {
@@ -163,6 +206,8 @@ export function trackAll(pumpIds: string[], trackC: number, why: string, targetF
 /** The decision for the pumps Phase B drives (`pumpIds`), one entry each. See the header for the rules. */
 export function decideLagHold(i: LagHoldInput, pumpIds: string[]): LagHoldDecision {
   const depthF = i.depthF ?? LH.DEPTH_F;
+  const stuckF = Number.isFinite(i.stuckUnderF) ? (i.stuckUnderF as number) : LH.STUCK_UNDER_F;
+  const stuckMin = Number.isFinite(i.stuckUnderMin) ? (i.stuckUnderMin as number) : LH.STUCK_UNDER_MIN;
   const track = (why: string, lead: LagHoldDecision["lead"] = null, holdC: number | null = null) =>
     trackAll(pumpIds, i.trackC, why, i.targetF, lead, holdC);
 
@@ -223,6 +268,31 @@ export function decideLagHold(i: LagHoldInput, pumpIds: string[]): LagHoldDecisi
     dip = ` The tank is ${r1(deficit)} °F under the curve on this poll only: one poll is a dip, not a trend.`;
   }
 
+  // stuck under: more than stuckF under the curve in force at every poll of the last stuckMin of THIS call (the same
+  // tank, target and subtraction as the deep deficit above). Only evidence ends the run: a poll with no stage called, or
+  // a tank reading back within stuckF. A poll with no tank reading and a hole in the series do not, and polls that stop
+  // before either is found leave the run's start unknown ⇒ track — missing data never delays this release. One pass
+  // back over the window's polls, and only while the tank is under now.
+  let stuck = "";
+  if (deficit > stuckF + EPS) {
+    let j = k - 1;
+    for (; j >= 0; j--) {
+      const t = usable[j].tank_f;
+      if (!calledAt(usable[j]).length || (t != null && Number.isFinite(t) && targetF - t <= stuckF + EPS)) break;
+    }
+    const underS = usable[k].ts - usable[j + 1].ts; // back to the oldest poll of the run
+    const underMin = Math.round(underS / 60);
+    if (underS >= stuckMin * 60 - LH.POLL_SLACK_S) {
+      return track(`released: stuck_under — the tank has been more than ${stuckF} °F under the curve in force for ${underMin} min of this call ` +
+        `(${r1(tank)} °F against ${r1(targetF)} °F)`, lead);
+    }
+    if (j < 0) {
+      return track(`released: the tank is ${r1(deficit)} °F under the curve in force and the polls on hand (${underMin} min) do not reach back to where that began — ` +
+        `stuck_under cannot be ruled out (unknown ⇒ track)`, lead);
+    }
+    stuck = ` The tank has been more than ${stuckF} °F under the curve for ${underMin} of the ${stuckMin} min that release the hold.`;
+  }
+
   // hot water is flowing (dhwflow.ts): a shower must never go cold, so ANY deficit releases — on one poll, with no
   // 12 °F. At or above the curve there is nothing to recover and the hold stands. This branch can only release.
   let dhw = "";
@@ -248,7 +318,7 @@ export function decideLagHold(i: LagHoldInput, pumpIds: string[]): LagHoldDecisi
       pumps[id] = {
         decision: "hold", would_send_c: holdC,
         reason: `stage ${stage} is not the lead (stage ${leadStage}: ${name}, ${p.state}): held at ${holdC} °C, so it starts on its own only when its return ` +
-          `falls below about ${r1(startF)} °F, ${r1(targetF - startF)} °F under the curve in force (${r1(targetF)} °F).${dip}${dhw}`,
+          `falls below about ${r1(startF)} °F, ${r1(targetF - startF)} °F under the curve in force (${r1(targetF)} °F).${dip}${stuck}${dhw}`,
       };
     }
   }

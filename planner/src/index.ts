@@ -60,7 +60,7 @@ import {
   digest, etDay, etHour, etDayStart, evaluatedChecks, pumpRetryAllowed, type Verdict, type DayRow, type TrendOut, type StoppedPump, type CheckKind,
 } from "./pumphealth";
 import { PhaseB, operativeLeadF, staleProofApplicable, staleProofNote, type OperativeLead } from "./phaseb";
-import { parseLagHoldConfig, i1Uncovered, type LagHoldSignals } from "./laghold";
+import { parseLagHoldConfig, i1Uncovered, LH, type LagHoldSignals } from "./laghold";
 import { DhwFlow, parseDhwFlowConfig } from "./dhwflow";
 import { TempiqFlowReader, parseDhwFlowSource } from "./dhwflow-tempiq";
 import { decayScanOnce } from "./decay";
@@ -248,6 +248,8 @@ const SHAPED_CURVE_STAMP = SHAPED_CURVE_MODE !== "off";
 // LAG HOLD (laghold.ts, owner design 2026-12-03): LAG_HOLD=off | shadow | live, default SHADOW — Phase B decides per pump
 // whether the lag pump would be held at a lower setpoint, records it on /health.phase_b.lag_hold and sends the normal
 // value. live (the owner's later call, with HBX lagT ≈ 10) sends the hold value to the held pump. LAG_HOLD_DEPTH_F = 8.
+// LAG_HOLD_STUCK_UNDER_F = 3 and LAG_HOLD_STUCK_UNDER_MIN = 20: the tank more than 3 °F under the curve in force for
+// 20 min of one call releases the hold (stuck_under; owner: never ~30 min under target without both pumps).
 const LAG_HOLD_CFG = parseLagHoldConfig(process.env);
 for (const e of LAG_HOLD_CFG.errors) console.warn(e);
 const phaseB = PHASE_B_ENABLED && hub
@@ -257,7 +259,8 @@ const phaseB = PHASE_B_ENABLED && hub
       // (codex passes 1–2 on #162: the dying container must not renew a 90-min pump lease, and a cached held=true
       // can be stale after 12 min of failed renews while a successor has claimed the row).
       async () => !shuttingDown && (!WRITER_LEASE_ENABLED || await store.holdsWriterLease(INSTANCE_ID, INSTANCE_FRESH_MS)),
-      LAG_HOLD_CFG.mode === "off" ? null : { mode: LAG_HOLD_CFG.mode, depthF: LAG_HOLD_CFG.depthF, signals: () => lagHoldSignals() })
+      LAG_HOLD_CFG.mode === "off" ? null : { mode: LAG_HOLD_CFG.mode, depthF: LAG_HOLD_CFG.depthF,
+        stuckUnderF: LAG_HOLD_CFG.stuckUnderF, stuckUnderMin: LAG_HOLD_CFG.stuckUnderMin, signals: () => lagHoldSignals() })
   : null;
 /** The pump ids a LIVE lag hold is in force on right now (empty in shadow and off): what the alarms and I1 excuse. */
 const lagHeld = (): Set<string> => new Set(Object.keys(phaseB?.liveHolds() ?? {}));
@@ -372,7 +375,7 @@ let predictedCapLatched = false; // one predictive cap alert per episode
 const ADJACENCY_SETBACK_SHADOW = process.env.ADJACENCY_SETBACK_SHADOW === "1";
 if (PHASE_B_ENABLED && !hub) console.warn("PHASE_B_ENABLED but no hub configured — tracking disabled");
 if (phaseB) console.log(`PHASE B ${PHASE_B_DRY_RUN ? "DRY-RUN" : "ACTIVE"} for ${PHASE_B_PUMPS.join(", ")} (target + ${5}°F, leased)`);
-if (phaseB) console.log(`LAG HOLD ${LAG_HOLD_CFG.mode.toUpperCase()} (depth ${LAG_HOLD_CFG.depthF}°F)${LAG_HOLD_CFG.mode === "shadow" ? " — decides and records only; every pump is sent the tracking value" : ""}`);
+if (phaseB) console.log(`LAG HOLD ${LAG_HOLD_CFG.mode.toUpperCase()} (depth ${LAG_HOLD_CFG.depthF}°F; released when the tank is more than ${LAG_HOLD_CFG.stuckUnderF}°F under for ${LAG_HOLD_CFG.stuckUnderMin} min of a call)${LAG_HOLD_CFG.mode === "shadow" ? " — decides and records only; every pump is sent the tracking value" : ""}`);
 
 const cToF = (c: number) => (c * 9) / 5 + 32;
 
@@ -1314,17 +1317,21 @@ async function genEpisode(key: "lockout" | "shed", on: boolean, title = "", body
 }
 
 /**
- * LAG HOLD (laghold.ts): what Phase B's decision reads beyond its own lead terms. The HBX polls of the last 45 min (the
- * stage relays say which stage leads; the tank feeds the two-poll deep-deficit release), the hub frame checkI1 read at
- * the top of THIS poll (no extra hub traffic; an older one is not this poll's and counts as unknown), the stage watch's
- * open episodes, and one_pump_losing per pump. That check runs after the poll (checkPumpHealth), so its state here is
- * the previous tick's: a hold is released on the Phase B cycle after the episode opens. Unknown anything ⇒ track.
+ * LAG HOLD (laghold.ts): what Phase B's decision reads beyond its own lead terms. The HBX polls of the last
+ * LH.POLL_WINDOW_MIN (180 min; the stage relays say which stage leads, the tank feeds the two-poll deep-deficit release
+ * and the stuck-under run). It was 45 min, and a call with both relays closed for longer than that lost its lead, since
+ * the lead is the stage last seen called alone. Still one read per Phase B cycle on the table's primary key, about 37
+ * slx_readings rows instead of 10 (checkPumpHealth runs the same query over 130 min every poll), and the decision
+ * walks them once. Then the hub frame checkI1 read at the top of THIS poll (no extra hub traffic; an older one is not
+ * this poll's and counts as unknown), the stage watch's open episodes, and one_pump_losing per pump. That check runs
+ * after the poll (checkPumpHealth), so its state here is the previous tick's: a hold is released on the Phase B cycle
+ * after the episode opens. Unknown anything ⇒ track.
  * dhwDraw is the hot-water flow poller's verdict as of now (dhwflow.ts; null while it is dormant): it can only add a
  * release, and it is read here once per Phase B cycle, so a draw releases the hold on the cycle after it turns active.
  */
 async function lagHoldSignals(): Promise<LagHoldSignals> {
   const nowMs = Date.now();
-  const polls = await store.tankWindow(new Date(nowMs - 45 * 60_000));
+  const polls = await store.tankWindow(new Date(nowMs - LH.POLL_WINDOW_MIN * 60_000));
   const hs = healthHubState && nowMs - healthHubState.atMs <= 2 * 60_000 ? healthHubState.state : null;
   const blind = hs ? piStateUnverifiable(hs) : "no hub state from this poll";
   const stages = stageWatch.status();

@@ -189,7 +189,10 @@ poll.
 **The decision**, every Phase B cycle, per pump: `track` (the normal Phase B setpoint) or `hold`.
 
 - **Lead** = the one mapped stage called at the newest HBX poll. With both called, the stage that was called alone
-  most recently in the same unbroken call (HBX rotation lets either stage lead). Not known → `track`.
+  most recently in the same unbroken call (HBX rotation lets either stage lead). Not known → `track`. Each decision
+  reads the last 180 min of HBX polls (`LH.POLL_WINDOW_MIN`, about 37 rows, one query), so the lead survives a call
+  with both relays closed for up to 3 h. It was 45 min, and the replay's 2026-10-17 21:40 call lost its lead at
+  minute 45. Both relays closed for longer than the window is still "not known" → `track`.
 - **Hold** only the pump on a stage that is not the lead, and only while the lead pump is online, not faulted, not
   switched off by a person (#212), has no stage episode open, and is engaged (heating or defrost).
 - **Hold setpoint** = the curve in force's output at the live outdoor − `LAG_HOLD_DEPTH_F` + 9 °F, rounded **up** to
@@ -200,6 +203,8 @@ poll.
   - `one_pump_losing` is tripped or open for the lead pump;
   - the lead pump faults, goes offline, is switched off by a person, gets a stage episode, or stops being engaged;
   - the tank is ≥ 12 °F under the curve in force on **two consecutive** HBX polls (one poll is a dip, not a trend);
+  - **`stuck_under`**: the tank has been more than `LAG_HOLD_STUCK_UNDER_F` (3 °F) under the curve in force at every
+    poll of the last `LAG_HOLD_STUCK_UNDER_MIN` (20 min) of this call (Stuck under, below);
   - an owner boost is active or arming (#231), an identification probe is being led, or the plan block in force is an
     excursion (DHW pre-boost, sanitize soak, bank, storm). These are the terms Phase B leads upward;
   - anything is stale or unknown: the newest HBX reading older than 7.5 min, relays or tank missing, the lead not
@@ -212,9 +217,36 @@ poll.
 | `LAG_HOLD_DEPTH_F` | 8 °F (env, 4–11) | how deep a dip under the curve in force one pump handles alone |
 | restart differential | 9 °F | reg 2010 (about 5 °C), measured 2026-12-03; a constant in `laghold.ts` |
 | deep deficit | 12 °F on 2 polls | release; the depth may not reach it, so the pump's own start always comes first |
+| `LAG_HOLD_STUCK_UNDER_F` | 3 °F (env, 1–11) | `stuck_under`: the tank more than this far under the curve in force … |
+| `LAG_HOLD_STUCK_UNDER_MIN` | 20 min (env, 10–60) | … at every poll of this many minutes of one call → release |
+| poll window | 180 min | the HBX polls each decision reads (`LH.POLL_WINDOW_MIN`); the lead is known while it holds a poll with one stage called |
 | hot-water draw | flow seen for 2 min (env, 0–10), tank under the curve at all | release on one poll; see below |
 | HBX freshness | 450 s | an older reading, or a longer gap between polls, is unknown |
 | hold floor | 45 °C | Phase B never sends below it |
+
+**Stuck under (`stuck_under`).** Owner rule, 2026-12-03: the tank must never sit below target for about 30 min without
+both heat pumps. A replay at HBX `lagT` 5 found six calls (11/25 11:17, 11/26 02:32, 11/23 23:27, 11/20 16:30 among
+them) where the held pump waited 30–40 min with the tank 6–8 °F under target. That is above its own start (hold
+setpoint − 9 °F) and above the 12 °F deep deficit, so no rule released it. `stuck_under` is the time cap: when the tank
+has been more than 3 °F under the curve in force at every HBX poll of the last 20 min of this call, the decision is
+`track`: `released: stuck_under — the tank has been more than 3 °F under the curve in force for 20 min of this call
+(113.5 °F against 119.9 °F)`. 3 °F is the HBX's own ±2 °F band (`htDif` 4) plus 1, so an ordinary call that is
+recovering never counts.
+
+- It reads what the deep-deficit rule reads: each poll's tank against the target in force **now**.
+- The 20 min run back from the newest poll. Two things end the run: a poll with no stage called (the call began after
+  it), or a tank reading back within 3 °F. So the count starts again when the tank recovers and when a new call begins.
+- Missing data never delays it. A poll without a tank reading or without relays, and a hole in the series, do not end
+  the run. If the polls on hand stop inside the run (a long outage, a new database), where it began is unknown, and the
+  decision is `track` at once.
+- While the count runs, the hold's reason shows it: `The tank has been more than 3 °F under the curve for 15 of the
+  20 min that release the hold.`
+- It is checked after the deep deficit and before the hot-water draw. Like every release it is the next Phase B
+  cycle's tracking write: 20 min on the polls, up to one poll before the first reading, and one cycle to write is the
+  owner's 30.
+- A release sends the tracking setpoint; it does not start the pump. A called pump at tracking starts when its return
+  is under setpoint − 9 °F, which is 2.2–4 °F under the target (3.3 °F at 119.9 °F). A tank sitting 3–4 °F under can
+  be released and still not start the second pump.
 
 **Hot-water flow release (`dhwflow.ts`).** **Source (owner 2026-12-03: no second service polls Streamlabs):** `DHW_FLOW_SOURCE=tempiq` (the default when
 `TEMPIQ_SURFACE_TOKEN` is set) reads TempIQ's `GET /api/insights/water-flow?device=<STREAMLABS_DHW_DEVICE_ID>` (`dhwflow-tempiq.ts`; TempIQ names the meter by its serial, so it is asked for by device id), which TempIQ's worker
@@ -260,9 +292,10 @@ Streamlabs account locked.
 - `live`: the held pump is sent the hold value, on the same 90-minute lease. Promotion is the owner's call.
 - `off`: nothing is decided.
 
-`/health.phase_b.lag_hold` = `{mode, depth_f, restart_diff_f, deep_deficit_f, deep_polls, min_c, at, lead, target_f,
-track_c, hold_c, release, pumps: {<id>: {decision, reason, would_send_c, sent_c}}, holding, changes_24h,
-config_errors}`. `release` says why nothing is held (null while a hold is decided). `would_send_c` is what live would
+`/health.phase_b.lag_hold` = `{mode, depth_f, restart_diff_f, deep_deficit_f, deep_polls, min_c, stuck_under_f,
+stuck_under_min, poll_window_min, at, lead, target_f, track_c, hold_c, release, pumps: {<id>: {decision, reason,
+would_send_c, sent_c}}, holding, changes_24h, config_errors}`. `release` says why nothing is held (null while a hold is
+decided); a `stuck_under` release starts with `released: stuck_under`. `would_send_c` is what live would
 send and `sent_c` what this cycle did send, so in shadow the two differ exactly on a would-be hold. `holding` lists the
 pumps a live hold is in force on. `changes_24h` counts decision changes (in memory, reset by a redeploy): in live each
 one is a real setpoint write on the lag pump, so read it before promoting.
@@ -528,6 +561,8 @@ heartbeats every poll (§Phase B).
 | `PHASE_B_CAP_C` | `75` | Planner-side setpoint cap in °C (the bridge config clamp, not the reg-2027 factory 55; the Pi's live bounds stay authoritative). The floor, 45 °C, is a constant. |
 | `LAG_HOLD` | `shadow` | `off` \| `shadow` (decides and reports `/health.phase_b.lag_hold`; sends the normal value) \| `live` (sends the hold value to the lag pump). An unknown value is `shadow`. Promotion is the owner's call — see §Lag hold. |
 | `LAG_HOLD_DEPTH_F` | `8` | How far under the curve in force the held pump starts on its own (4–11 °F). |
+| `LAG_HOLD_STUCK_UNDER_F` | `3` | `stuck_under`: the tank more than this far under the curve in force (1–11 °F) … |
+| `LAG_HOLD_STUCK_UNDER_MIN` | `20` | … for this many minutes of one call releases the lag hold (10–60). An invalid value is the default. See §Lag hold, Stuck under. |
 | `STREAMLABS_EMAIL` | unset | Streamlabs account login for the hot-water flow poller (`dhwflow.ts`); unset = dormant. See §Lag hold, Hot-water flow release. |
 | `STREAMLABS_PASSWORD` | unset | Streamlabs account password (SRP via Cognito); needed with the email. |
 | `STREAMLABS_DHW_DEVICE_ID` | `19f7f676-d96a-4a08-a8a0-6acabb2bd83c` | The Streamlabs monitor on the hot-water line. |
