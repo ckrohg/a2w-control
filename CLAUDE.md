@@ -43,8 +43,10 @@ declared-vs-live; run it before believing any stage claim, including this one.
 The live config sits OUTSIDE the repo, so no merge, tag or deploy changes it; edit it on the Pi, back it up first.
 
 **Live safety layer (2026-11-24; verify with `scripts/drift-check.sh` and `/health`, not this list):**
-- **HBX `lagT` = 60** (drift-check [9]). At 180 the HBX never added the second pump or the backup, which was the
-  Oct 14–16 incident's root cause (`incident-20261016-hp2-e21-investigation.md` §6). Never raise it to save
+- **HBX `lagT` = 45** (drift-check [9] fails anything above 45). At 180 the HBX never added the second pump or the backup, which was the
+  Oct 14–16 incident's root cause (`incident-20261016-hp2-e21-investigation.md` §6). 60 → 45 on 2026-12-02 (owner): on
+  Sun 2026-11-29 one pump lost the tank 120 → 92 °F while the second waited the full 60 min. Next is a planner-driven
+  dynamic lagT (lower it only while the tank is clearly losing; PR #336's `one_pump_losing` is the detector). Never raise it to save
   element energy; the element is gated by its SPAN breaker ("Buffer Tank", kept OPEN) instead.
 - **Self-heal LIVE** on the Pi (`self_heal.live`, `circuits_verified`): power-cycles a pump's SPAN circuit on E21.
   #292 (a blind Pi is blind, not two dead pumps) has been on the Pi since release-20261122-1 (2026-11-22). The

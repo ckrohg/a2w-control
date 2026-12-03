@@ -331,15 +331,18 @@ echo "[9] HBX lag-stage timer — the setting behind the 2026-10-16 no-heat inci
 # backup ZERO times in 10 weeks, including the 14 h incident call with the lead pump faulted. Set back to 60 on
 # 2026-10-19 (owner-authorized); the element stays gated by its SPAN breaker instead. The planner reads the live value
 # from the HBX every poll and reports it at /health.unserved.lag_t_min.
-EXPECT_LAGT=60
+# 2026-12-02 23:40 ET: 60 -> 45 (owner-authorized, guarded write). On Sun 2026-11-29 one pump ran flat out while the
+# tank fell 120 -> 92 F and the second waited the full 60 min. A planner-driven dynamic lagT (drop it while the tank is
+# clearly losing) is next, so a value BELOW the declared one is expected at times; only a value above it fails.
+EXPECT_LAGT=45
 if [ -n "$HEALTH" ]; then
   LAGT="$(jq -r '.unserved.lag_t_min // empty' <<<"$HEALTH")"
   if [ -z "$LAGT" ]; then
     skip "planner does not report /health.unserved.lag_t_min yet"
-  elif [ "${LAGT%.*}" -eq "$EXPECT_LAGT" ]; then
-    pass "HBX lagT=${LAGT} min (declared ${EXPECT_LAGT}) — a faulted lead pump hands over within the hour"
+  elif [ "${LAGT%.*}" -le "$EXPECT_LAGT" ]; then
+    pass "HBX lagT=${LAGT} min (declared at most ${EXPECT_LAGT}) — the second heat pump joins within ${LAGT} min of a call"
   else
-    fail "HBX lagT=${LAGT} min, declared ${EXPECT_LAGT} — at 180 the second heat pump never joined (#132, incident 2026-10-16)"
+    fail "HBX lagT=${LAGT} min, declared at most ${EXPECT_LAGT} — at 180 the second heat pump never joined (#132, incident 2026-10-16)"
   fi
 fi
 
