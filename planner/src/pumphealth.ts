@@ -63,7 +63,8 @@ export const PH = {
   MAX_SPAN_GAP_S: 120,          // span samples ~25 s
   MAX_SLX_GAP_S: 450,           // HBX poll 5 min (+ jitter) — stagewatch MAX_STEP_MS
   STAGE_IDLE_WINDOW_S: 2 * 3600, // #172: tank below target this long with the stage never called
-  STAGE_IDLE_DEADBAND_F: 3,     // "below target" = more than this under the curve in force (the HBX calls at target − htDif/2 = −2 °F)
+  STAGE_IDLE_DEADBAND_F: 4,     // "below target" = more than this under the curve in force (the HBX calls at target − htDif/2;
+                                // htDif 6 since 2026-12-04 ⇒ −3 °F, so 4 keeps the old 1 °F of slack — it was 3 at htDif 4)
   STAGE_IDLE_SETBACK_F: 3,      // a curve change that lowers the target by more than this is a setback (stale-target ADOPTION_TOLERANCE_F)
   STAGE_IDLE_MIN_SAMPLES: 18,   // of the 24 five-minute HBX polls in 2 h
   ONE_PUMP_CALL_S: 20 * 60,     // one_pump_losing: one mapped stage called alone at every HBX poll this far back
