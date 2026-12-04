@@ -7,6 +7,14 @@ TENET runs as **tenet-core**: the journal, the session board and delegation. Its
 - **Delegate:** research and reviews go to `delegate_to_claude_code` (account B, `claude-fable-5-2`). Tests, docs and contained fixes go to `queue_task`.
 - Every code file gets a `@purpose` header comment.
 
+## How to decide a control change (owner rule, 2026-12-04)
+
+- **Replay before you propose.** Before you recommend a setpoint, staging, timing or band change, or say a problem is fixed, replay or simulate it against the history we already have: past showers, calls and weather, from a local restore of the planner DB. Never query production for this. Show the before and after numbers. "Should help" and "worth $X" need a replay or a fit behind them.
+- **Weigh every variable.** Separate what we control (tank target and floor, HBX htDif and lagT, lag hold, pre-boost and sanitize timing, which pump leads) from what we don't (outdoor temperature, hot-water use, zone load). Net each tradeoff before you quote a saving: COP against water temperature, start-up loss against band width, standby loss, and the cost of running both pumps.
+- **Comfort is a hard limit.** A lukewarm shower or a cold room is never an acceptable cost of a saving, however large.
+- **Heavy analysis:** use Fable via `delegate_to_claude_code`. Read mode cannot run code, so build the data pack (CSVs) first and give the delegate the data paths.
+- **Electricity** is a flat 37.2¢/kWh with no time-of-use rate.
+
 ## Current Focus
 
 **A2W Control** — custom IoT control bridge for 2× Arctic (Guangdong Macon MAHRW030ZA/BEH2) air-to-water heat pumps at 6 Black Brook Rd, South Hamilton, MA (North Shore; DOE climate zone 5A — same house as TempIQ / 6bb-solar / OutageWatch). Personal infrastructure project, not a startup — ignore GTM/brand framing.
