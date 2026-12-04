@@ -26,6 +26,7 @@ import { shapeCurve, curveOutputF, canShapeFromFeed, parseShapedCurveMode, curve
 import { solveWinterDp, DEFAULT_TANK_UA, type DpHour } from "./winterdp";
 import { aggregateTankUa } from "./tank-ua-push";
 import { hygieneVerdict, hygieneIntervalH, lastDwellEnd, drawGapStats } from "./hygiene";
+import { parseUsageCfg, decideUsage, fetchUsageHistory, USAGE_REFRESH_MS, type UsageHistory, type UsageVerdict } from "./hygiene-usage";
 import { AutoPilot } from "./autopilot";
 import { SpanWatch } from "./spanwatch";
 import {
@@ -297,6 +298,34 @@ const TEMPIQ_SURFACE_TOKEN = process.env.TEMPIQ_SURFACE_TOKEN;
 const DHW_FLOW_SRC = parseDhwFlowSource(process.env);
 for (const e of DHW_FLOW_SRC.errors) console.warn(e);
 const DHW_FLOW_CFG = parseDhwFlowConfig(process.env);
+
+// I8 USAGE GATE (owner 2026-12-04, hygiene-usage.ts): skip the sanitize while the real hot-water meter shows the DHW coil
+// was flushed by use in the last HYGIENE_STAGNATION_H (24 h): ≥ HYGIENE_FLUSH_GALLONS (3) in total, or ≥
+// HYGIENE_FLUSH_MINUTES (2) of flow when gallons are missing. Unknown meter ⇒ the plain interval rule, never a skip.
+const USAGE = parseUsageCfg(process.env);
+for (const e of USAGE.errors) console.warn(e);
+let usageHist: UsageHistory | null = null;
+let usageFetchedAtMs = 0;
+let usageError: string | null = null;
+let usageErrorLogged = false;
+/** The meter's flush verdict as of now, re-reading TempIQ's history at most every USAGE_REFRESH_MS (5 s timeout). */
+async function usageVerdictNow(): Promise<UsageVerdict> {
+  const nowMs = Date.now();
+  if (USAGE.cfg.enabled && TEMPIQ_SURFACE_TOKEN && nowMs - usageFetchedAtMs >= USAGE_REFRESH_MS) {
+    usageFetchedAtMs = nowMs;
+    try {
+      usageHist = await fetchUsageHistory(TEMPIQ_BASE_URL, TEMPIQ_SURFACE_TOKEN, DHW_FLOW_CFG.deviceId, nowMs, USAGE.cfg);
+      usageError = null;
+      usageErrorLogged = false;
+    } catch (e) {
+      usageHist = null;
+      usageError = `history read failed: ${(e as Error).message}`;
+      if (!usageErrorLogged) { console.warn(`[i8 usage] ${usageError} — sanitize falls back to the interval rule`); usageErrorLogged = true; }
+    }
+  }
+  return decideUsage(usageHist, nowMs, USAGE.cfg, !TEMPIQ_SURFACE_TOKEN && USAGE.cfg.enabled ? "no TEMPIQ_SURFACE_TOKEN" : usageError);
+}
+let i8Usage: UsageVerdict | null = null;
 for (const e of DHW_FLOW_CFG.errors) console.warn(e);
 // TempIQ writes a flow row within ~15 s of a change (its fast flow watch), so the TempIQ source polls every 15 s
 // unless DHW_FLOW_POLL_SECONDS says otherwise (4 reads/min of TempIQ's 60/min insights budget).
@@ -691,6 +720,13 @@ const SANITIZE_DWELL_MIN = 30;
  *  hour BEFORE it expires, and skip a redundant soak otherwise. Errors ⇒ true (fail safe). The soak runs
  *  on the plan→autopilot→Phase B path (setpoint-coordinated so it clears I1); checkI8 only alarms. */
 async function sanitizeDueNow(): Promise<{ due: boolean; urgent: boolean }> {
+  // The usage gate comes first: a coil flushed by real use is not stagnant, whatever the cadence setting.
+  try {
+    i8Usage = await usageVerdictNow();
+    if (i8Usage.state === "flushed") return { due: false, urgent: false };
+  } catch (e) {
+    console.error("[i8 usage] verdict failed — interval rule:", (e as Error).message);
+  }
   if (!autoSanitizeLive) return { due: true, urgent: false }; // OFF = conservative daily soak
   try {
     const intervalH = hygieneIntervalH(lastOutdoorF, HYGIENE_BASE_INTERVAL_H, HYGIENE_SUMMER_INTERVAL_H, HYGIENE_SUMMER_OUTDOOR_F);
@@ -750,11 +786,19 @@ async function checkI8(): Promise<void> {
   // Completeness gate scales with the window (≈ the original 200-of-26h ≈ 64%), so a sparse history
   // (planner just started / DB gap) never false-fires the alert or an auto-soak.
   const minReadings = Math.round((intervalH * 200) / 26);
-  const { dwellMin, satisfied, overdue, blind, largestGapMin } = hygieneVerdict(res, {
+  const v = hygieneVerdict(res, {
     verifyF: SANITIZE_VERIFY_F,
     dwellMin: SANITIZE_DWELL_MIN,
     minReadings,
   });
+  // A coil flushed by real use (usage gate) is satisfied: no overdue / blind page for a soak skipped on purpose.
+  // An unknown meter leaves the dwell verdict exactly as it was, so a missed soak still pages.
+  i8Usage = await usageVerdictNow().catch(() => i8Usage);
+  const flushed = i8Usage?.state === "flushed";
+  const { dwellMin, largestGapMin } = v;
+  const satisfied = v.satisfied || flushed;
+  const overdue = v.overdue && !flushed;
+  const blind = v.blind && !flushed;
   i8LastIntervalH = intervalH;
   i8LastDwellMin = Math.round(dwellMin);
   i8LastSatisfied = satisfied;
@@ -785,7 +829,7 @@ async function checkI8(): Promise<void> {
     );
   } else if (satisfied && i8Alerted) {
     i8Alerted = false;
-    await ntfy("I8 hygiene satisfied", `Tank held ≥${SANITIZE_VERIFY_F}°F for ${Math.round(dwellMin)} min — daily pasteurization met.`, "default", { tier: "record", resolved: true });
+    await ntfy("I8 hygiene satisfied", flushed ? `The DHW coil was flushed by use (${i8Usage?.reason}).` : `Tank held ≥${SANITIZE_VERIFY_F}°F for ${Math.round(dwellMin)} min — daily pasteurization met.`, "default", { tier: "record", resolved: true });
     if (i8Escalated) {
       i8Escalated = false;
       await ntfy("I8 hygiene soak completed", `Tank held ≥${SANITIZE_VERIFY_F}°F for ${Math.round(dwellMin)} min.`, "default",
@@ -814,7 +858,7 @@ async function checkI8(): Promise<void> {
   // The owner hears about hygiene only when it has been missed for I8_ATTENTION_H — days, not one window.
   if (i8Alerted && !i8Escalated) {
     const long = await store.getRecentSeries(I8_ATTENTION_H);
-    if (long.length >= Math.round((I8_ATTENTION_H * 200) / 26) && !lastDwellEnd(long, SANITIZE_VERIFY_F, SANITIZE_DWELL_MIN)) {
+    if (!flushed && long.length >= Math.round((I8_ATTENTION_H * 200) / 26) && !lastDwellEnd(long, SANITIZE_VERIFY_F, SANITIZE_DWELL_MIN)) {
       i8Escalated = true;
       await ntfy(
         `I8 hygiene: no ${SANITIZE_DWELL_MIN}-min ≥${SANITIZE_VERIFY_F}°F soak in ${I8_ATTENTION_H}h`,
@@ -2860,6 +2904,18 @@ async function main(): Promise<void> {
             },
             hygiene: {
               auto_sanitize: autoSanitizeLive,
+              // the usage gate (hygiene-usage.ts): flushed ⇒ the soak is skipped and I8 counts as satisfied
+              usage_gate: {
+                enabled: USAGE.cfg.enabled,
+                stagnation_h: USAGE.cfg.stagnationH, flush_gallons: USAGE.cfg.flushGallons, flush_minutes: USAGE.cfg.flushMinutes,
+                meter_state: i8Usage?.state ?? null,
+                skipped_by_use: i8Usage?.state === "flushed",
+                flush_basis: i8Usage?.basis ?? null,
+                flush_total: i8Usage?.total ?? null,
+                last_flush_at: i8Usage?.lastFlushAtMs != null ? new Date(i8Usage.lastFlushAtMs).toISOString() : null,
+                reason: i8Usage?.reason ?? null,
+                config_errors: USAGE.errors,
+              },
               base_interval_h: HYGIENE_BASE_INTERVAL_H,
               summer_interval_h: HYGIENE_SUMMER_INTERVAL_H,
               effective_interval_h: i8LastIntervalH,
