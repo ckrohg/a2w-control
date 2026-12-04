@@ -57,13 +57,13 @@ async function main(): Promise<void> {
   assert.equal(parseLiveChecks("").live.has("stage_never_called"), false, "shadow by default");
   assert.equal(parseLiveChecks("stage_never_called").error, null);
 
-  // ── 2. below for less than 2 h, or within the 3 °F deadband → ok ─────────────────────────────────────────────────────
+  // ── 2. below for less than 2 h, or within the STAGE_IDLE_DEADBAND_F deadband → ok ─────────────────────────────────────────────────────
   {
-    const late = judge(series((k, n) => (k < n - 22 ? 118 : 110))); // within 3 °F until 1 h 50 min ago
+    const late = judge(series((k, n) => (k < n - 22 ? 118 : 110))); // within the deadband until 1 h 50 min ago
     assert.equal(late.state, "ok", late.reason);
-    assert.match(late.reason, /within 3 °F of the curve in force .*below it for 110 min since/);
+    assert.match(late.reason, new RegExp(`within ${PH.STAGE_IDLE_DEADBAND_F} °F of the curve in force .*below it for 110 min since`));
     const target = 130 + (32 * (110 - 130)) / 60;
-    assert.equal(judge(series(() => target - PH.STAGE_IDLE_DEADBAND_F + 0.05)).state, "ok", "inside the 3 °F deadband is not 'below target'");
+    assert.equal(judge(series(() => target - PH.STAGE_IDLE_DEADBAND_F + 0.05)).state, "ok", "inside the deadband is not 'below target'");
     assert.equal(judge(series(() => target - PH.STAGE_IDLE_DEADBAND_F - 0.05)).state, "tripped", "just past it is");
   }
 
