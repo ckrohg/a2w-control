@@ -62,6 +62,7 @@ import {
 } from "./pumphealth";
 import { PhaseB, operativeLeadF, staleProofApplicable, staleProofNote, type OperativeLead } from "./phaseb";
 import { parseLagHoldConfig, i1Uncovered, LH, type LagHoldSignals } from "./laghold";
+import { parseShowerWindowCfg, learnShowerWindow, showerWindowVerdict, fetchShowerDraws, SW, type ShowerWindow, type ShowerWindowVerdict } from "./shower-window";
 import { DhwFlow, parseDhwFlowConfig } from "./dhwflow";
 import { TempiqFlowReader, parseDhwFlowSource } from "./dhwflow-tempiq";
 import { decayScanOnce } from "./decay";
@@ -326,6 +327,33 @@ async function usageVerdictNow(): Promise<UsageVerdict> {
   return decideUsage(usageHist, nowMs, USAGE.cfg, !TEMPIQ_SURFACE_TOKEN && USAGE.cfg.enabled ? "no TEMPIQ_SURFACE_TOKEN" : usageError);
 }
 let i8Usage: UsageVerdict | null = null;
+// Learned shower window (shower-window.ts, owner 2026-12-04): the lag hold is released in the hours the hot-water meter
+// says a shower is likely. Re-learned every SW.REFRESH_MS from the last LAG_HOLD_SHOWER_LOOKBACK_D days; a failed read
+// keeps the last window for up to SW.MAX_AGE_MS, then the verdict is unknown ⇒ released.
+const SHOWER_WIN = parseShowerWindowCfg(process.env);
+for (const e of SHOWER_WIN.errors) console.warn(e);
+let showerWin: ShowerWindow | null = null;
+let showerWinError: string | null = null;
+let showerWinTriedAtMs = 0;
+let showerWinVerdict: ShowerWindowVerdict | null = null;
+async function showerWindowNow(): Promise<ShowerWindowVerdict> {
+  const nowMs = Date.now();
+  if (SHOWER_WIN.cfg.enabled && TEMPIQ_SURFACE_TOKEN && nowMs - showerWinTriedAtMs >= SW.REFRESH_MS) {
+    showerWinTriedAtMs = nowMs;
+    try {
+      const draws = await fetchShowerDraws(TEMPIQ_BASE_URL, TEMPIQ_SURFACE_TOKEN, DHW_FLOW_CFG.deviceId, nowMs, SHOWER_WIN.cfg);
+      showerWin = learnShowerWindow(draws, nowMs, SHOWER_WIN.cfg);
+      showerWinError = null;
+      console.log(`[shower window] learned hours ${showerWin.hours.join(",") || "(none)"} from ${showerWin.showers} showers in ${SHOWER_WIN.cfg.lookbackD} d`);
+    } catch (e) {
+      showerWinError = `history read failed: ${(e as Error).message}`;
+      console.warn(`[shower window] ${showerWinError} — keeping the last window up to ${SW.MAX_AGE_MS / 3_600_000} h, then unknown ⇒ released`);
+    }
+  }
+  showerWinVerdict = showerWindowVerdict(showerWin, nowMs, SHOWER_WIN.cfg,
+    !TEMPIQ_SURFACE_TOKEN && SHOWER_WIN.cfg.enabled ? "no TEMPIQ_SURFACE_TOKEN" : showerWinError);
+  return showerWinVerdict;
+}
 for (const e of DHW_FLOW_CFG.errors) console.warn(e);
 // TempIQ writes a flow row within ~15 s of a change (its fast flow watch), so the TempIQ source polls every 15 s
 // unless DHW_FLOW_POLL_SECONDS says otherwise (4 reads/min of TempIQ's 60/min insights budget).
@@ -1392,6 +1420,7 @@ async function lagHoldSignals(): Promise<LagHoldSignals> {
     pumpsBlind: blind,
     losing: Object.values(STAGE_MAP.map).filter((id) => pumpWatch.isOpen("one_pump_losing", id) || checks[id]?.one_pump_losing?.state === "tripped"),
     dhwDraw: dhwFlow.enabled ? dhwFlow.release(nowMs) : null,
+    showerWindow: await showerWindowNow().catch((e) => ({ state: "unknown" as const, reason: `shower window failed: ${(e as Error).message} — unknown ⇒ released` })),
   };
 }
 
@@ -2849,7 +2878,16 @@ async function main(): Promise<void> {
                   owner_alerts: phaseB.ownerEpisodes(),
                   // LAG HOLD (laghold.ts): per pump track | hold, why, and what LIVE would send (would_send_c) beside what
                   // this cycle sent (sent_c). mode shadow = nothing differs from normal tracking; holding = live holds now.
-                  lag_hold: { ...(phaseB.lagHoldStatus() ?? { mode: "off" }), config_errors: LAG_HOLD_CFG.errors } }
+                  lag_hold: { ...(phaseB.lagHoldStatus() ?? { mode: "off" }), config_errors: LAG_HOLD_CFG.errors,
+                    shower_window: {
+                      enabled: SHOWER_WIN.cfg.enabled, lookback_d: SHOWER_WIN.cfg.lookbackD, threshold: SHOWER_WIN.cfg.threshold,
+                      pre_h: SHOWER_WIN.cfg.preH, min_gallons: SHOWER_WIN.cfg.minGallons, tz: SHOWER_WIN.cfg.tz,
+                      hours: showerWin?.hours ?? null, hours_per_day: showerWin ? showerWin.hours.length : null,
+                      p_by_hour: showerWin?.p ?? null, showers: showerWin?.showers ?? null,
+                      learned_at: showerWin ? new Date(showerWin.learnedAtMs).toISOString() : null,
+                      state: showerWinVerdict?.state ?? null, reason: showerWinVerdict?.reason ?? null,
+                      error: showerWinError, config_errors: SHOWER_WIN.errors,
+                    } } }
               : "disabled",
             // #136: the per-poll floor re-check — last decision and the raises it made in the past 24 h.
             demand_floor_cadence: (() => {

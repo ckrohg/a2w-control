@@ -50,6 +50,11 @@
  * in force by ANY amount (the same tank and target the deep-deficit rule reads), track — one poll is enough, there is no
  * 12 °F. With the tank at or above the curve there is nothing to recover and the hold stands. The signal can only
  * release: absent, null, not active, stale or unknown leaves every rule above exactly as it was, and it never holds.
+ *
+ * LEARNED SHOWER WINDOW (showerWindow, from shower-window.ts; owner 2026-12-04). Checked right after the excursions: in
+ * an hour the hot-water meter says a shower is likely (or when that is unknown) every pump tracks, so the tank is kept
+ * topped up BEFORE the water runs; most cold showers on the Nov 22–30 replay started from a tank already pulled down.
+ * Outside those hours, or with the window off, every rule here is exactly as it was.
  */
 
 export const LH = {
@@ -166,6 +171,11 @@ export interface LagHoldSignals {
    * null or absent = no such signal (the poller is dormant). It only ever adds a release.
    */
   dhwDraw?: { active: boolean; reason: string } | null;
+  /**
+   * The learned shower window (shower-window.ts): `in_window` or `unknown` release the hold (the HBX's own lagT staging
+   * runs, so the tank is kept topped up in the hours a shower is likely); `outside`, `off`, null or absent change nothing.
+   */
+  showerWindow?: { state: "in_window" | "outside" | "unknown" | "off"; reason: string } | null;
 }
 export interface LagHoldInput extends LagHoldSignals {
   /** now, in seconds, on the polls' clock */
@@ -212,6 +222,8 @@ export function decideLagHold(i: LagHoldInput, pumpIds: string[]): LagHoldDecisi
     trackAll(pumpIds, i.trackC, why, i.targetF, lead, holdC);
 
   if (i.excursion) return track(`released: ${i.excursion}`);
+  const sw = i.showerWindow;
+  if (sw && (sw.state === "in_window" || sw.state === "unknown")) return track(`released: ${sw.reason}`);
   const mapped = Object.keys(i.stageMap);
   if (mapped.length < 2) return track("no second stage is mapped: there is no lag pump to hold");
 
