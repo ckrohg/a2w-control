@@ -579,6 +579,10 @@ heartbeats every poll (§Phase B).
 | `AUTO_SANITIZE_ENABLED` | off | `1` seeds `controller_flags.auto_sanitize`: checkI8 fires one guarded `boost(131, 60)` per overdue soak. Seed only; `POST /api/sanitize` owns it afterwards. |
 | `HYGIENE_MAX_INTERVAL_H` | `26` | Rolling window in which the tank must have held a real pasteurizing dwell (I8). Hard-capped at 72 h in `hygiene.ts`. |
 | `HYGIENE_SUMMER_INTERVAL_H` | = the base interval | The I8 interval in the cool-tank regime (outdoor ≥ 55 °F). |
+| `HYGIENE_USAGE_GATE` | `on` | Usage gate (owner 2026-12-04, `hygiene-usage.ts`): skip the sanitize while the real hot-water meter (TempIQ `GET /api/insights/water-flow/history`) shows the DHW coil (~2 gal) was flushed by use in the last `HYGIENE_STAGNATION_H`. A flush also counts as I8 satisfied, so no page. Unknown meter (no token, read error, newest sample > 15 min old, a > 60-min gap in the window, truncated) ⇒ the plain interval rule, never a skip. `/health.dhw.hygiene.usage_gate` shows the verdict. |
+| `HYGIENE_STAGNATION_H` | `24` | Hours without a flush after which the coil counts as stagnant (6–72). |
+| `HYGIENE_FLUSH_GALLONS` | `3` | A flush: draws in the window totalling this many gallons (about 1.5× the coil), used when every draw carries gallons. |
+| `HYGIENE_FLUSH_MINUTES` | `2` | A flush when gallons are missing: this many minutes of flow in total, from any number of draws (2+ gal even at sink flow). |
 | `BANK_F` | `0` | #58 afternoon bank: raise the day's warmest-hour block to `dhwFloor + BANK_F`. Clamped to 0–15; 0 = off. |
 | `DHW_FLOOR_F` | `120` | DHW-ready floor, which also sets the idle target. Clamped to 112–125; unparseable = 120. `/health.dhw.floor_f`. |
 | `DHW_SHOWER_WINDOWS` | unset | Owner-declared shower windows, `HH:MM-HH:MM,…` local time, added to the learned pre-boost peaks. A declared start always opens a window, the hour before it is kept free so that window's boost lands there, and learned peaks that end before the first declared start get no boost (learned `[2,6]`,`[7,13]` + `06:00-10:00` → `[6,13]`: one boost, at 05:00, none at night). Declare the earliest showers of the day. `/health.dhw.shower_windows`. |
