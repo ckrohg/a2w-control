@@ -219,6 +219,7 @@ poll.
 | deep deficit | 12 °F on 2 polls | release; the depth may not reach it, so the pump's own start always comes first |
 | `LAG_HOLD_STUCK_UNDER_F` | 3 °F (env, 1–11) | `stuck_under`: the tank more than this far under the curve in force … |
 | `LAG_HOLD_STUCK_UNDER_MIN` | 20 min (env, 10–60) | … at every poll of this many minutes of one call → release |
+| Learned shower window | `LAG_HOLD_SHOWER_*` (below) | in a local hour the hot-water meter says a shower is likely (or when that is unknown) → release; shower-window.ts |
 | poll window | 180 min | the HBX polls each decision reads (`LH.POLL_WINDOW_MIN`); the lead is known while it holds a poll with one stage called |
 | hot-water draw | flow seen for 2 min (env, 0–10), tank under the curve at all | release on one poll; see below |
 | HBX freshness | 450 s | an older reading, or a longer gap between polls, is unknown |
@@ -563,6 +564,11 @@ heartbeats every poll (§Phase B).
 | `LAG_HOLD_DEPTH_F` | `8` | How far under the curve in force the held pump starts on its own (4–11 °F). |
 | `LAG_HOLD_STUCK_UNDER_F` | `3` | `stuck_under`: the tank more than this far under the curve in force (1–11 °F) … |
 | `LAG_HOLD_STUCK_UNDER_MIN` | `20` | … for this many minutes of one call releases the lag hold (10–60). An invalid value is the default. See §Lag hold, Stuck under. |
+| `LAG_HOLD_SHOWER_WINDOW` | `on` | `off` removes the learned shower window: the lag hold then runs at every hour, as before 2026-12-04. |
+| `LAG_HOLD_SHOWER_LOOKBACK_D` | `14` | Days of meter history the window is learned from (7–28); each day back counts 0.93× the one after it. Re-learned every 6 h; a failed read keeps the last window up to 48 h, then unknown ⇒ released. |
+| `LAG_HOLD_SHOWER_THRESHOLD` | `0.15` | An hour joins the window when the decay-weighted share of days with a shower starting in it is at least this (0.05–0.5). Walk-forward replay Nov 22–30: 0.15 ≈ 11 h/day, 7 of 30 showers under 113 °F (12 with no window). |
+| `LAG_HOLD_SHOWER_PRE_H` | `1` | Hours before each shower hour that also join the window, so the tank is topped up before the water runs (0–3). |
+| `LAG_HOLD_SHOWER_MIN_GALLONS` | `8` | A draw counts as a shower from this many gallons (2–30); a draw without gallons counts from 5 minutes. |
 | `STREAMLABS_EMAIL` | unset | Streamlabs account login for the hot-water flow poller (`dhwflow.ts`); unset = dormant. See §Lag hold, Hot-water flow release. |
 | `STREAMLABS_PASSWORD` | unset | Streamlabs account password (SRP via Cognito); needed with the email. |
 | `STREAMLABS_DHW_DEVICE_ID` | `19f7f676-d96a-4a08-a8a0-6acabb2bd83c` | The Streamlabs monitor on the hot-water line. |
