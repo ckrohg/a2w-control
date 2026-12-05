@@ -164,3 +164,34 @@ export async function fetchShowerDraws(baseUrl: string, token: string, deviceId:
   }
   return [...byStart.values()].sort((x, y) => x.startMs - y.startMs);
 }
+
+/**
+ * PRE-BOOST CAP OUTSIDE SHOWER HOURS (owner 2026-12-05). The #135 pre-boosts are learned from tank drops, which are
+ * mostly zone calls in winter, so the afternoon/evening window was boosted to ~135 °F every day although the meter
+ * shows few showers then. Closed-loop replay (Nov 22 – Dec 4): a boost whose window does NOT start in a learned
+ * shower hour, capped at 130 °F, saved ~$5/month with 1 shower under 113 °F instead of 2 (same worst trough);
+ * removing those boosts entirely brought back 4 more cold showers, so they are capped, not removed.
+ * A window that starts in a learned shower hour keeps its full boost. No trustworthy learned window (null) ⇒ no cap.
+ */
+export interface PreBoostLike { windowStart: number; windowEnd: number; boostF: number }
+export function capOffHoursPreBoosts<T extends PreBoostLike>(boosts: T[], floorF: number, showerHours: number[] | null, capF: number | null): { boosts: T[]; capped: string[] } {
+  if (capF == null || showerHours == null) return { boosts, capped: [] };
+  const maxBoost = Math.max(0, Math.floor(capF - floorF));
+  const capped: string[] = [];
+  const out = boosts.map((b) => {
+    if (showerHours.includes(b.windowStart) || b.boostF <= maxBoost) return b;
+    capped.push(`${String(b.windowStart).padStart(2, "0")}:00 window +${b.boostF} → +${maxBoost} °F (not a learned shower hour; cap ${capF} °F)`);
+    return { ...b, boostF: maxBoost };
+  });
+  return { boosts: out, capped };
+}
+
+/** PREBOOST_OFFHOURS_CAP_F: a number 121–140 (default 130), or "off" for no cap. */
+export function parsePreBoostCap(env: Record<string, string | undefined>): { capF: number | null; errors: string[] } {
+  const raw = (env.PREBOOST_OFFHOURS_CAP_F ?? "").trim().toLowerCase();
+  if (raw === "") return { capF: 130, errors: [] };
+  if (raw === "off") return { capF: null, errors: [] };
+  const v = Number(raw);
+  if (Number.isFinite(v) && v >= 121 && v <= 140) return { capF: v, errors: [] };
+  return { capF: 130, errors: [`PREBOOST_OFFHOURS_CAP_F=${JSON.stringify(env.PREBOOST_OFFHOURS_CAP_F)} ignored (121–140 or off) — 130`] };
+}

@@ -62,7 +62,7 @@ import {
 } from "./pumphealth";
 import { PhaseB, operativeLeadF, staleProofApplicable, staleProofNote, type OperativeLead } from "./phaseb";
 import { parseLagHoldConfig, i1Uncovered, LH, type LagHoldSignals } from "./laghold";
-import { parseShowerWindowCfg, learnShowerWindow, showerWindowVerdict, fetchShowerDraws, SW, type ShowerWindow, type ShowerWindowVerdict } from "./shower-window";
+import { parseShowerWindowCfg, learnShowerWindow, showerWindowVerdict, fetchShowerDraws, capOffHoursPreBoosts, parsePreBoostCap, SW, type ShowerWindow, type ShowerWindowVerdict } from "./shower-window";
 import { DhwFlow, parseDhwFlowConfig } from "./dhwflow";
 import { TempiqFlowReader, parseDhwFlowSource } from "./dhwflow-tempiq";
 import { decayScanOnce } from "./decay";
@@ -336,6 +336,9 @@ let showerWin: ShowerWindow | null = null;
 let showerWinError: string | null = null;
 let showerWinTriedAtMs = 0;
 let showerWinVerdict: ShowerWindowVerdict | null = null;
+const PREBOOST_CAP = parsePreBoostCap(process.env);
+for (const e of PREBOOST_CAP.errors) console.warn(e);
+let preBoostCapped: string[] = [];
 async function showerWindowNow(): Promise<ShowerWindowVerdict> {
   const nowMs = Date.now();
   if (SHOWER_WIN.cfg.enabled && TEMPIQ_SURFACE_TOKEN && nowMs - showerWinTriedAtMs >= SW.REFRESH_MS) {
@@ -1853,7 +1856,14 @@ async function shadowOnce(): Promise<void> {
     console.warn("dhw learner failed, using default windows:", (e as Error).message);
   }
   // Sized from the 90th-percentile sag since 2026-10-30 (owner: no lukewarm showers; p75 left the worst mornings short).
-  const preBoosts = sags.map((w) => ({ windowStart: w.windowStart, windowEnd: w.windowEnd, boostF: Math.max(0, Math.round(w.sagP90F)), sagP75F: w.sagP75F, sagP90F: w.sagP90F, n: w.n }));
+  const rawPreBoosts = sags.map((w) => ({ windowStart: w.windowStart, windowEnd: w.windowEnd, boostF: Math.max(0, Math.round(w.sagP90F)), sagP75F: w.sagP75F, sagP90F: w.sagP90F, n: w.n }));
+  // Owner 2026-12-05: a boost for a window that does not start in a learned shower hour is capped (shower-window.ts
+  // capOffHoursPreBoosts). Only a fresh learned window caps anything: none, or a stale one ⇒ the boosts stand as learned.
+  const freshShowerHours = showerWin && Date.now() - showerWin.learnedAtMs <= SW.MAX_AGE_MS && SHOWER_WIN.cfg.enabled ? showerWin.hours : null;
+  const capRes = capOffHoursPreBoosts(rawPreBoosts, DEFAULT_OPTS.dhwFloorF, freshShowerHours, PREBOOST_CAP.capF);
+  const preBoosts = capRes.boosts;
+  if (capRes.capped.join() !== preBoostCapped.join()) console.log(`[pre-boost] ${capRes.capped.length ? capRes.capped.join("; ") : "no off-hours cap in force"}`);
+  preBoostCapped = capRes.capped;
   dhwPreBoosts = sags;
   learnedWindowsForHealth = learned ? learned.windows : null;
   // Rolling-horizon fix: the bank / soak blocks this plan's own history already placed at hours that have started,
@@ -2931,6 +2941,7 @@ async function main(): Promise<void> {
               floor_f: DEFAULT_OPTS.dhwFloorF,
               // #285: the boost is placed in the hour before the window at floor + sag — no standby allowance any more
               min_draws: MIN_PREBOOST_DRAWS, min_boost_f: MIN_PREBOOST_F, max_boost_f: MAX_PREBOOST_F,
+              offhours_cap_f: PREBOOST_CAP.capF, offhours_capped: preBoostCapped, offhours_cap_errors: PREBOOST_CAP.errors,
               // peaks = hours where ≥ 50 % of observed days had a draw (unpadded); the floor windows are the padded 25 % ones
               peak_threshold: 0.5, floor_windows: learnedWindowsForHealth,
               // owner-declared shower windows (env DHW_SHOWER_WINDOWS), combined with the peaks above by dhw.ts

@@ -3,7 +3,7 @@
  * released, and the lag hold's release on it.
  */
 import assert from "node:assert/strict";
-import { learnShowerWindow, showerWindowVerdict, parseShowerWindowCfg, localDayHour, isShower, SW } from "./shower-window";
+import { learnShowerWindow, showerWindowVerdict, parseShowerWindowCfg, localDayHour, isShower, SW, capOffHoursPreBoosts, parsePreBoostCap } from "./shower-window";
 import { decideLagHold, type LagHoldInput } from "./laghold";
 
 const { cfg } = parseShowerWindowCfg({});
@@ -69,6 +69,24 @@ for (const state of ["in_window", "unknown"] as const) {
   const d = decideLagHold({ ...base, showerWindow: { state, reason: "08:00 is a learned shower hour" } }, ["pump1", "pump2"]);
   assert.equal(d.pumps.pump2.decision, "track", `${state} releases the hold`);
   assert.match(d.release ?? "", /released: 08:00 is a learned shower hour/);
+}
+
+// off-hours pre-boost cap (owner 2026-12-05)
+{
+  const boosts = [{ windowStart: 6, windowEnd: 13, boostF: 16, n: 50 }, { windowStart: 15, windowEnd: 24, boostF: 16, n: 40 }, { windowStart: 17, windowEnd: 20, boostF: 5, n: 9 }];
+  const r = capOffHoursPreBoosts(boosts, 121, [6, 7, 8, 9, 10, 11, 12], 130);
+  assert.equal(r.boosts[0].boostF, 16, "a window starting in a shower hour keeps its full boost");
+  assert.equal(r.boosts[1].boostF, 9, "an off-hours window is capped at 130 °F (121 + 9)");
+  assert.equal(r.boosts[2].boostF, 5, "a boost already under the cap is untouched");
+  assert.equal(r.boosts[1].n, 40, "the other fields are kept");
+  assert.equal(r.capped.length, 1); assert.match(r.capped[0], /15:00 window \+16 → \+9/);
+  assert.deepEqual(capOffHoursPreBoosts(boosts, 121, null, 130).boosts, boosts, "no learned window ⇒ no cap");
+  assert.deepEqual(capOffHoursPreBoosts(boosts, 121, [6], null).boosts, boosts, "cap off ⇒ no cap");
+  assert.equal(capOffHoursPreBoosts(boosts, 121, [], 120).boosts[1].boostF, 0, "a cap below the floor never goes negative");
+  assert.deepEqual(parsePreBoostCap({}), { capF: 130, errors: [] });
+  assert.equal(parsePreBoostCap({ PREBOOST_OFFHOURS_CAP_F: "off" }).capF, null);
+  assert.equal(parsePreBoostCap({ PREBOOST_OFFHOURS_CAP_F: "128" }).capF, 128);
+  assert.equal(parsePreBoostCap({ PREBOOST_OFFHOURS_CAP_F: "99" }).errors.length, 1);
 }
 
 console.log("shower-window: all assertions passed");

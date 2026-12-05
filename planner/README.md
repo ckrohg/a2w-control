@@ -569,6 +569,7 @@ heartbeats every poll (§Phase B).
 | `LAG_HOLD_SHOWER_THRESHOLD` | `0.15` | An hour joins the window when the decay-weighted share of days with a shower starting in it is at least this (0.05–0.5). Walk-forward replay Nov 22–30: 0.15 ≈ 11 h/day, 7 of 30 showers under 113 °F (12 with no window). |
 | `LAG_HOLD_SHOWER_PRE_H` | `1` | Hours before each shower hour that also join the window, so the tank is topped up before the water runs (0–3). |
 | `LAG_HOLD_SHOWER_MIN_GALLONS` | `8` | A draw counts as a shower from this many gallons (2–30); a draw without gallons counts from 5 minutes. |
+| `PREBOOST_OFFHOURS_CAP_F` | `130` | A #135 pre-boost for a window that does not start in a learned shower hour is capped at this tank target (121–140, or `off`). Windows starting in a shower hour keep their full boost; no fresh learned window ⇒ no cap. Replay Nov 22 – Dec 4: ~$5/month, 1 shower under 113 °F vs 2. |
 | `STREAMLABS_EMAIL` | unset | Streamlabs account login for the hot-water flow poller (`dhwflow.ts`); unset = dormant. See §Lag hold, Hot-water flow release. |
 | `STREAMLABS_PASSWORD` | unset | Streamlabs account password (SRP via Cognito); needed with the email. |
 | `STREAMLABS_DHW_DEVICE_ID` | `19f7f676-d96a-4a08-a8a0-6acabb2bd83c` | The Streamlabs monitor on the hot-water line. |
