@@ -171,27 +171,41 @@ export async function fetchShowerDraws(baseUrl: string, token: string, deviceId:
  * shows few showers then. Closed-loop replay (Nov 22 – Dec 4): a boost whose window does NOT start in a learned
  * shower hour, capped at 130 °F, saved ~$5/month with 1 shower under 113 °F instead of 2 (same worst trough);
  * removing those boosts entirely brought back 4 more cold showers, so they are capped, not removed.
- * A window that starts in a learned shower hour keeps its full boost. No trustworthy learned window (null) ⇒ no cap.
+ * A window that starts in a learned shower hour is capped at showerCapF instead (owner 2026-12-05, default 127 °F):
+ * the morning boost was sized from zone-driven tank drops (~137 °F). Replay with the 130 °F off-hours cap in force:
+ * 127 °F saved ~$4/month, worst shower trough unchanged (109.7 vs 109.8 °F), showers under 113 °F 1 → 2, short
+ * (<10 min) showers worst 111.6 °F; no morning boost at all brought back a 98 °F shower, so it is capped, not removed.
+ * No trustworthy learned window (null) ⇒ no cap at all (the hotter, safe side).
  */
 export interface PreBoostLike { windowStart: number; windowEnd: number; boostF: number }
-export function capOffHoursPreBoosts<T extends PreBoostLike>(boosts: T[], floorF: number, showerHours: number[] | null, capF: number | null): { boosts: T[]; capped: string[] } {
-  if (capF == null || showerHours == null) return { boosts, capped: [] };
-  const maxBoost = Math.max(0, Math.floor(capF - floorF));
+export function capOffHoursPreBoosts<T extends PreBoostLike>(boosts: T[], floorF: number, showerHours: number[] | null, capF: number | null, showerCapF: number | null = null): { boosts: T[]; capped: string[] } {
+  if (showerHours == null) return { boosts, capped: [] };
   const capped: string[] = [];
   const out = boosts.map((b) => {
-    if (showerHours.includes(b.windowStart) || b.boostF <= maxBoost) return b;
-    capped.push(`${String(b.windowStart).padStart(2, "0")}:00 window +${b.boostF} → +${maxBoost} °F (not a learned shower hour; cap ${capF} °F)`);
+    const inShower = showerHours.includes(b.windowStart);
+    const cap = inShower ? showerCapF : capF;
+    if (cap == null) return b;
+    const maxBoost = Math.max(0, Math.floor(cap - floorF));
+    if (b.boostF <= maxBoost) return b;
+    capped.push(`${String(b.windowStart).padStart(2, "0")}:00 window +${b.boostF} → +${maxBoost} °F (${inShower ? "learned shower hour" : "not a learned shower hour"}; cap ${cap} °F)`);
     return { ...b, boostF: maxBoost };
   });
   return { boosts: out, capped };
 }
 
-/** PREBOOST_OFFHOURS_CAP_F: a number 121–140 (default 130), or "off" for no cap. */
-export function parsePreBoostCap(env: Record<string, string | undefined>): { capF: number | null; errors: string[] } {
-  const raw = (env.PREBOOST_OFFHOURS_CAP_F ?? "").trim().toLowerCase();
-  if (raw === "") return { capF: 130, errors: [] };
+function parseCap(env: Record<string, string | undefined>, name: string, dflt: number): { capF: number | null; errors: string[] } {
+  const raw = (env[name] ?? "").trim().toLowerCase();
+  if (raw === "") return { capF: dflt, errors: [] };
   if (raw === "off") return { capF: null, errors: [] };
   const v = Number(raw);
   if (Number.isFinite(v) && v >= 121 && v <= 140) return { capF: v, errors: [] };
-  return { capF: 130, errors: [`PREBOOST_OFFHOURS_CAP_F=${JSON.stringify(env.PREBOOST_OFFHOURS_CAP_F)} ignored (121–140 or off) — 130`] };
+  return { capF: dflt, errors: [`${name}=${JSON.stringify(env[name])} ignored (121–140 or off) — ${dflt}`] };
+}
+/** PREBOOST_OFFHOURS_CAP_F: a number 121–140 (default 130), or "off" for no cap. */
+export function parsePreBoostCap(env: Record<string, string | undefined>): { capF: number | null; errors: string[] } {
+  return parseCap(env, "PREBOOST_OFFHOURS_CAP_F", 130);
+}
+/** PREBOOST_SHOWER_CAP_F: cap for a window that starts in a learned shower hour, 121–140 (default 127), or "off". */
+export function parseShowerPreBoostCap(env: Record<string, string | undefined>): { capF: number | null; errors: string[] } {
+  return parseCap(env, "PREBOOST_SHOWER_CAP_F", 127);
 }

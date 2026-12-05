@@ -3,7 +3,7 @@
  * released, and the lag hold's release on it.
  */
 import assert from "node:assert/strict";
-import { learnShowerWindow, showerWindowVerdict, parseShowerWindowCfg, localDayHour, isShower, SW, capOffHoursPreBoosts, parsePreBoostCap } from "./shower-window";
+import { learnShowerWindow, showerWindowVerdict, parseShowerWindowCfg, localDayHour, isShower, SW, capOffHoursPreBoosts, parsePreBoostCap, parseShowerPreBoostCap } from "./shower-window";
 import { decideLagHold, type LagHoldInput } from "./laghold";
 
 const { cfg } = parseShowerWindowCfg({});
@@ -87,6 +87,15 @@ for (const state of ["in_window", "unknown"] as const) {
   assert.equal(parsePreBoostCap({ PREBOOST_OFFHOURS_CAP_F: "off" }).capF, null);
   assert.equal(parsePreBoostCap({ PREBOOST_OFFHOURS_CAP_F: "128" }).capF, 128);
   assert.equal(parsePreBoostCap({ PREBOOST_OFFHOURS_CAP_F: "99" }).errors.length, 1);
+  // shower-hour cap (owner 2026-12-05): the morning boost is capped at 127 °F, off-hours still at 130 °F
+  const m = capOffHoursPreBoosts(boosts, 121, [6, 7, 8, 9, 10, 11, 12], 130, 127);
+  assert.equal(m.boosts[0].boostF, 6, "a shower-hour window is capped at 127 °F (121 + 6)");
+  assert.equal(m.boosts[1].boostF, 9, "the off-hours window is still capped at 130 °F");
+  assert.equal(m.capped.length, 2); assert.match(m.capped[0], /06:00 window \+16 → \+6 °F \(learned shower hour; cap 127/);
+  assert.deepEqual(capOffHoursPreBoosts(boosts, 121, null, 130, 127).boosts, boosts, "no learned window ⇒ no cap at all");
+  assert.deepEqual(parseShowerPreBoostCap({}), { capF: 127, errors: [] });
+  assert.equal(parseShowerPreBoostCap({ PREBOOST_SHOWER_CAP_F: "off" }).capF, null);
+  assert.equal(parseShowerPreBoostCap({ PREBOOST_SHOWER_CAP_F: "200" }).errors.length, 1);
 }
 
 console.log("shower-window: all assertions passed");
