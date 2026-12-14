@@ -22,6 +22,7 @@ import { TempiqReader, parseCopRefetchRequest } from "./tempiq-read";
 import { parseJsonObject, BODY_TOO_LARGE, MAX_BODY_BYTES } from "./httpbody";
 import { HubClient, type HubState, hubActuationsInFlight } from "./hub";
 import { computeShadowPlan, curveTargetF, fetchForecast, forecastWithFallback, bandFor, DEFAULT_OPTS, DemandFloor, MIN_PREBOOST_DRAWS, MIN_PREBOOST_F, MAX_PREBOOST_F, priorExcursionsFromPlans, raiseBoostsToGuard } from "./shadow";
+import { capWatchStep, newCapWatchState, CAP_WATCH } from "./capwatch";
 import { shapeCurve, curveOutputF, canShapeFromFeed, parseShapedCurveMode, curveAlreadyInForce } from "./curve";
 import { solveWinterDp, DEFAULT_TANK_UA, type DpHour } from "./winterdp";
 import { aggregateTankUa } from "./tank-ua-push";
@@ -176,9 +177,8 @@ let winterDpState: Record<string, unknown> | null = null; // /health surface
 // zone calling across consecutive hourly shadow cycles = the signature of the 135°F strictCap
 // under-serving an emitter (the as-found system ran 145–165°F on such days). Latched: one
 // urgent (email-tier) alert per episode; clears when any leg of the condition breaks.
-const CAP_WATCH_OUTDOOR_F = 35;
-const CAP_WATCH_STREAK = 3; // consecutive shadow cycles ≈ hours
-const capWatchStreaks = new Map<string, number>();
+// Judged in capwatch.ts (owner review 2026-12-08): device curve in force, zones that could use more, not gaining.
+const capWatch = newCapWatchState();
 // #90 escalation backstop: consecutive shadow cycles each zone has been calling. A zone
 // still calling after a full cycle is not keeping up at the current supply temp, whatever
 // the room telemetry says (demand.setpointF is null whenever a zone is off, and has never
@@ -196,7 +196,6 @@ let zoneCallPrunedAt = 0;
 /** #136: the demand floor is re-checked every poll and the current plan block raised in place when it lags. */
 const FLOOR_CADENCE_ENABLED = process.env.FLOOR_CADENCE !== "0";
 const floorCadence = { lastCheckAt: null as string | null, lastFloorF: null as number | null, lastBlockF: null as number | null, lastDecision: null as string | null, raises: [] as { at: string; ts: string; from: number; to: number }[] };
-let capWatchLatched = false;
 
 // Phase 3 v2: narrow daily auto-sanitize. The FIRST automated write to the pumps.
 // OFF by default — deploying this changes NOTHING until AUTO_SANITIZE_ENABLED=1.
@@ -2123,31 +2122,23 @@ async function shadowOnce(): Promise<void> {
     }
   }
 
-  // #59 cap-adequacy watch (see CAP_WATCH_* above) — runs on the FINAL plan values.
+  // #59 cap-adequacy watch (capwatch.ts) — runs on the FINAL plan values.
   try {
     const nowBlock = plan[0];
-    const pinned = nowBlock.tank_target_f >= DEFAULT_OPTS.strictCapF - 1;
     const calling = demandFeed?.callsHealthy() ? demandFeed.callingZoneIds() ?? [] : [];
-    if (nowBlock.outdoor_f < CAP_WATCH_OUTDOOR_F && pinned && calling.length) {
-      for (const id of calling) capWatchStreaks.set(id, (capWatchStreaks.get(id) ?? 0) + 1);
-      for (const id of [...capWatchStreaks.keys()]) if (!calling.includes(id)) capWatchStreaks.delete(id);
-      const persistent = [...capWatchStreaks.entries()].filter(([, n]) => n >= CAP_WATCH_STREAK);
-      if (persistent.length && !capWatchLatched) {
-        capWatchLatched = true;
-        const names = persistent
-          .map(([id]) => demandFeed?.zones().find((z) => z.id === id)?.name ?? id)
-          .join(", ");
-        await ntfy(
-          "Winter cap check: zones may need more than 135°F",
-          `${names} ${persistent.length === 1 ? "has" : "have"} been calling for ~${CAP_WATCH_STREAK}+ hours at ${Math.round(nowBlock.outdoor_f)}°F outdoor with the plan pinned at the ${DEFAULT_OPTS.strictCapF}°F cap. The as-found system ran hotter on days like this — if rooms are cold, the seasonal cap needs a deliberate raise (issue #59).`,
-          "urgent",
-          { tier: "attention", key: "cap-watch", // an owner decision on the cap, not an emergency
-            action: "Decide whether to allow a higher water temperature (Control page), or accept that these zones may run a little cool." },
-        );
-      }
-    } else {
-      capWatchStreaks.clear();
-      capWatchLatched = false;
+    const zones = (demandFeed?.zones() ?? []).filter((z) => calling.includes(z.id))
+      .map((z) => ({ id: z.id, name: z.name, calling: true, roomF: z.roomF, setpointF: z.setpointF, requiredSupplyF: z.requiredSupplyF }));
+    const deviceOutputF = lastDeviceCurve ? curveOutputF(lastDeviceCurve, nowBlock.outdoor_f) : null;
+    const cw = capWatchStep(capWatch, { outdoorF: nowBlock.outdoor_f, capF: DEFAULT_OPTS.strictCapF, planTargetF: nowBlock.tank_target_f, deviceOutputF, zones });
+    if (cw.fire.length) {
+      const names = cw.fire.join(", ");
+      await ntfy(
+        "Winter cap check: zones may need more than 135°F",
+        `${names} ${cw.fire.length === 1 ? "has" : "have"} been calling for ~${CAP_WATCH.STREAK}+ hours at ${Math.round(nowBlock.outdoor_f)}°F outdoor with the heat pumps at the ${DEFAULT_OPTS.strictCapF}°F cap, and ${cw.fire.length === 1 ? "is" : "are"} still under setpoint without warming. If rooms are cold, the seasonal cap needs a deliberate raise (issue #59).`,
+        "urgent",
+        { tier: "attention", key: "cap-watch", // an owner decision on the cap, not an emergency
+          action: "Decide whether to allow a higher water temperature (Control page), or accept that these zones may run a little cool." },
+      );
     }
   } catch (e) {
     console.warn("cap-adequacy watch failed:", (e as Error).message);
