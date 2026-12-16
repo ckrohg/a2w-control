@@ -232,8 +232,10 @@ step 'truncated state retains a saved timestamp' "$((T0 + 44 * 60))" '' "$T0" 0 
 # action even after 120 minutes, and is normalized to 0 when state is saved.
 reset_case
 seed_state "$T0" '' 0
+# The warning's wording depends on the bash version: 5.2 says "integer expression
+# expected", 5.3 (GitHub's runners) says "integer expected". Match the shared part.
 step 'empty restarts does not crash or act' "$((T0 + 120 * 60))" '' "$T0" 0 0 \
-    'all_offline for 120 min (restarts=) — waiting' 'integer expression expected'
+    'all_offline for 120 min (restarts=) — waiting' ': integer '
 
 if [ "$fails" -ne 0 ]; then
     printf 'FAIL bridge-watchdog.test.sh: %s of %s assertions failed\n' "$fails" "$assertions"
