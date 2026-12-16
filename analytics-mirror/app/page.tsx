@@ -13,6 +13,7 @@ import { SpanArmCard, type ArmState, type ArmEvent } from "./span-arm-card";
 import { PumpHealthCard } from "./pump-health-card";
 import { BackupGateCard } from "./backup-gate-card";
 import { fmtTime, fmtDay, fmtDateTime } from "@/lib/tz";
+import { commPct } from "@/lib/display";
 import { I1Banner } from "./i1-banner";
 import { StormBanner } from "./storm-banner";
 import { Chart, type Series, type Band } from "@/app/ui/chart";
@@ -28,9 +29,7 @@ export const fetchCache = "force-no-store";
 
 const f = (c: number | null) => (c == null ? null : (c * 9) / 5 + 32);
 const fmt = (v: number | null | undefined, d = 0) => (v == null ? "—" : v.toFixed(d));
-// Comm health — the Pi pushes readings.error_rate (fraction or %); surface it as link quality.
-const commPct = (er: number | null) =>
-  er == null ? "" : ` · ${(er <= 1 ? er * 100 : er).toFixed(0)}% comm err`;
+// Comm health suffix (" · N% comm err") is commPct in @/lib/display.
 
 type SlxLatest = {
   ts: number; tank_f: number | null; tank_target_f: number | null; outdoor_f: number | null;

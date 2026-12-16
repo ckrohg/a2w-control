@@ -4,6 +4,7 @@
 // explanatory empty state — the Pi UI over LAN/Funnel remains the break-glass full view.
 import { sql } from "@/lib/sql";
 import { fmtTime, fmtDateTime } from "@/lib/tz";
+import { eventChip, level, chipClass, fmtUptime, type Level } from "@/lib/display";
 import { recentEvents, latestSystemStat, recentSystemStats,
   type Event, type EventFilter, type SystemStat } from "@/lib/db";
 import { Chart, type Series } from "../ui/chart";
@@ -20,15 +21,7 @@ const EVENT_TABS: { key: EventFilter; label: string }[] = [
   { key: "runtime", label: "Runtime" },
 ];
 
-// Colored chip mirroring the Pi UI: fault/critical → red, write → warn, state → blue.
-function eventChip(e: Event): string {
-  const sev = (e.severity ?? "").toLowerCase();
-  if (e.type === "fault_on" || e.type === "fault_off" || sev === "critical") return "offline";
-  if (e.type && e.type.endsWith("_write")) return "warn";
-  if (e.type === "state") return "cooling";
-  return "";
-}
-
+// Event chip class (fault/critical → red, write → warn, state → blue) is eventChip in @/lib/display.
 async function EventLog({ filter, pumpNames }: { filter: EventFilter; pumpNames: Map<string, string> }) {
   let events: Event[] = [];
   let dbError = false;
@@ -105,16 +98,7 @@ function KV({ data, degC }: { data: Record<string, unknown> | undefined; degC?: 
 // Thresholds tuned for a Raspberry Pi 5: SoC throttles ~80–85°C; free disk on the SD/NVMe is
 // the one thing that grows; load compared to core count. Green = healthy, amber = watch,
 // red = act. A null metric (Linux-only field off the Pi, or pre-first-delta CPU%) shows grey.
-type Level = "ok" | "warn" | "bad" | "na";
-
-// higher value = worse (temp, cpu, mem, load); pass invert for "lower = worse" (free disk).
-function level(v: number | null | undefined, warn: number, bad: number, invert = false): Level {
-  if (v == null || !isFinite(v)) return "na";
-  const isBad = invert ? v <= bad : v >= bad;
-  const isWarn = invert ? v <= warn : v >= warn;
-  return isBad ? "bad" : isWarn ? "warn" : "ok";
-}
-const chipClass = (l: Level) => (l === "bad" ? "offline" : l === "warn" ? "warn" : l === "ok" ? "heating" : "off");
+// level() / chipClass() / fmtUptime() live in @/lib/display (tests/display.test.ts).
 
 function Metric({ label, text, lvl }: { label: string; text: string; lvl: Level }) {
   return (
@@ -123,12 +107,6 @@ function Metric({ label, text, lvl }: { label: string; text: string; lvl: Level 
       <span className={`chip ${chipClass(lvl)}`}>{text}</span>
     </span>
   );
-}
-
-function fmtUptime(s: number | null | undefined): string {
-  if (s == null || !isFinite(s)) return "—";
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600);
-  return d > 0 ? `${d}d ${h}h` : `${h}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
 async function PiHealth() {

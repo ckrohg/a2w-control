@@ -11,6 +11,7 @@
 // (nothing prunes), so the "all" window reaches back to when each table began recording.
 import { sql } from "@/lib/sql";
 import { fmtDay, fmtTime, fmtDateTime } from "@/lib/tz";
+import { autopilotTone, writeTone, phasebTone, type Tone } from "@/lib/display";
 import { I1Banner } from "../i1-banner";
 import { StormBanner } from "../storm-banner";
 
@@ -26,7 +27,6 @@ const WINDOWS: Record<string, { label: string; interval: string | null }> = {
 };
 
 type Kind = "autopilot" | "phaseb" | "write";
-type Tone = "ok" | "warn" | "shadow";
 type Event = {
   ts: number; // epoch seconds
   kind: Kind;
@@ -41,24 +41,8 @@ type Event = {
 const fmtF = (v: number | null | undefined) =>
   v == null || !isFinite(v as number) ? "—" : `${Math.round(v as number)}°F`;
 
-// Map a raw autopilot result word to a tone. "set"/"held" = it acted (or was already right);
-// "would-set" = shadow/dry-run (computed, wrote nothing); "rejected"/"rate-limited" = a guardrail
-// or the rate limiter held it back (the system working as designed, not an error to alarm on).
-function autopilotTone(result: string, dryRun: boolean): Tone {
-  if (dryRun || result.startsWith("would")) return "shadow";
-  if (result === "set" || result === "held") return "ok";
-  return "warn"; // rejected / rate-limited
-}
-function writeTone(result: string): Tone {
-  return result === "accepted" ? "ok" : "warn";
-}
-function phasebTone(result: string | null): Tone {
-  const r = (result ?? "").toLowerCase();
-  if (r.startsWith("would") || r.includes("dry")) return "shadow";
-  if (r.includes("sent") || r.includes("ok") || r.includes("set")) return "ok";
-  return "warn";
-}
-
+// Result → tone classifiers (autopilotTone / writeTone / phasebTone) live in @/lib/display,
+// tested in tests/display.test.ts.
 const TONE_COLOR: Record<Tone, string> = { ok: "var(--ok)", warn: "var(--warm)", shadow: "var(--dim)" };
 const KIND_STYLE: Record<Kind, { label: string; bg: string; fg: string }> = {
   autopilot: { label: "Auto-pilot", bg: "#14324e", fg: "var(--info)" },
