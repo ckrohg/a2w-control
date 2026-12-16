@@ -1,3 +1,4 @@
+/** @purpose Authenticate and store the Pi's validated telemetry and system-health pushes. */
 import { NextResponse } from "next/server";
 import { sql, query } from "@/lib/sql";
 import { ensureSchema, ensureEventsSchema, ensureSpanSchema, ensureSpanArmSchema,
@@ -186,7 +187,7 @@ export async function POST(req: Request) {
     console.error("span_arm ingest failed (telemetry unaffected):", err);
   }
 
-  // Pi system health (bridge/sysstat.py via exporter): the latest CPU/RAM/temp/disk row.
+  // Pi system health (bridge/sysstat.py via exporter): the latest CPU/RAM/temp/disk/Wi-Fi row.
   // Single upsert keyed on ts; wrapped so a malformed payload never fails the telemetry above.
   let systemStored = false;
   try {
@@ -195,12 +196,15 @@ export async function POST(req: Request) {
       await ensureSystemSchema();
       await sql`INSERT INTO system_stats
         (ts, cpu_pct, load1, load5, load15, ncpu, mem_used_pct, mem_total_mb, mem_avail_mb,
-         disk_used_pct, disk_free_gb, disk_total_gb, cpu_temp_c, uptime_s)
+         disk_used_pct, disk_free_gb, disk_total_gb, cpu_temp_c, uptime_s,
+         wifi_signal_dbm, wifi_link_quality, wifi_bssid, wifi_freq_mhz, wifi_bssid_changes)
         VALUES (${sys.ts}, ${sys.cpuPct}, ${sys.load1},
                 ${sys.load5}, ${sys.load15}, ${sys.ncpu},
                 ${sys.memUsedPct}, ${sys.memTotalMb}, ${sys.memAvailMb},
                 ${sys.diskUsedPct}, ${sys.diskFreeGb}, ${sys.diskTotalGb},
-                ${sys.cpuTempC}, ${sys.uptimeS})
+                ${sys.cpuTempC}, ${sys.uptimeS},
+                ${sys.wifiSignalDbm}, ${sys.wifiLinkQuality}, ${sys.wifiBssid},
+                ${sys.wifiFreqMhz}, ${sys.wifiBssidChanges})
         ON CONFLICT (ts) DO NOTHING`;
       await sql`DELETE FROM system_stats WHERE ts < ${ts - 90 * 86400}`;
       systemStored = true;
