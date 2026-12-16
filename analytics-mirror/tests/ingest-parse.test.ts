@@ -228,4 +228,84 @@ t("system: a good block keeps its numbers, junk fields → null", () => {
   assert.equal(sparse.load1, null);
 });
 
+t("system: a full Wi-Fi block keeps all five values and trims the BSSID", () => {
+  const sys = parseSystem({ system: {
+    ts: TS, uptime_s: 86400, wifi_signal_dbm: -79, wifi_link_quality: " 43 ",
+    wifi_bssid: "  aa:bb:cc:dd:ee:ff  ", wifi_freq_mhz: "2437", wifi_bssid_changes: 0,
+  } });
+  assert.ok(sys);
+  assert.equal(sys.uptimeS, 86400);
+  assert.equal(sys.wifiSignalDbm, -79);
+  assert.equal(sys.wifiLinkQuality, 43);
+  assert.equal(sys.wifiBssid, "aa:bb:cc:dd:ee:ff");
+  assert.equal(sys.wifiFreqMhz, 2437);
+  assert.equal(sys.wifiBssidChanges, 0);
+});
+
+t("system: junk Wi-Fi values become null", () => {
+  for (const junk of ["bad", " ", NaN, Infinity, -Infinity, {}, [], true, null]) {
+    const sys = parseSystem({ system: {
+      ts: TS, wifi_signal_dbm: junk, wifi_link_quality: junk,
+      wifi_bssid: {}, wifi_freq_mhz: junk, wifi_bssid_changes: junk,
+    } });
+    assert.ok(sys);
+    assert.equal(sys.wifiSignalDbm, null);
+    assert.equal(sys.wifiLinkQuality, null);
+    assert.equal(sys.wifiBssid, null);
+    assert.equal(sys.wifiFreqMhz, null);
+    assert.equal(sys.wifiBssidChanges, null);
+  }
+});
+
+t("system: an older bridge block still parses with null Wi-Fi fields", () => {
+  const sys = parseSystem({ system: { ts: TS, cpu_pct: 12.5, uptime_s: 86400 } });
+  assert.ok(sys);
+  assert.equal(sys.cpuPct, 12.5);
+  assert.equal(sys.uptimeS, 86400);
+  assert.equal(sys.wifiSignalDbm, null);
+  assert.equal(sys.wifiLinkQuality, null);
+  assert.equal(sys.wifiBssid, null);
+  assert.equal(sys.wifiFreqMhz, null);
+  assert.equal(sys.wifiBssidChanges, null);
+});
+
+t("system: an over-long or non-string BSSID becomes null; 32 trimmed characters fit", () => {
+  for (const wifi_bssid of ["x".repeat(33), 123, true, {}, [], null, undefined]) {
+    const sys = parseSystem({ system: { ts: TS, wifi_bssid } });
+    assert.ok(sys);
+    assert.equal(sys.wifiBssid, null);
+  }
+  assert.equal(parseSystem({ system: { ts: TS, wifi_bssid: ` ${"x".repeat(32)} ` } })?.wifiBssid,
+    "x".repeat(32));
+});
+
+t("system: fractional or out-of-range Wi-Fi integers become null without losing uptime", () => {
+  for (const invalid of [-79.5, "43.5", 2_147_483_648, "-2147483649"]) {
+    const sys = parseSystem({ system: {
+      ts: TS, uptime_s: 86400, wifi_signal_dbm: invalid, wifi_link_quality: invalid,
+      wifi_freq_mhz: invalid, wifi_bssid_changes: invalid,
+    } });
+    assert.ok(sys);
+    assert.equal(sys.uptimeS, 86400);
+    assert.equal(sys.wifiSignalDbm, null);
+    assert.equal(sys.wifiLinkQuality, null);
+    assert.equal(sys.wifiFreqMhz, null);
+    assert.equal(sys.wifiBssidChanges, null);
+  }
+});
+
+t("system: Wi-Fi integers accept both signed INT boundaries, including numeric strings", () => {
+  for (const value of [-2_147_483_648, 2_147_483_647, "-2147483648", "2147483647"]) {
+    const sys = parseSystem({ system: {
+      ts: TS, wifi_signal_dbm: value, wifi_link_quality: value,
+      wifi_freq_mhz: value, wifi_bssid_changes: value,
+    } });
+    assert.ok(sys);
+    assert.equal(sys.wifiSignalDbm, Number(value));
+    assert.equal(sys.wifiLinkQuality, Number(value));
+    assert.equal(sys.wifiFreqMhz, Number(value));
+    assert.equal(sys.wifiBssidChanges, Number(value));
+  }
+});
+
 console.log(`ingest-parse: ${n} passed`);

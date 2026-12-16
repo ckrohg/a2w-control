@@ -44,7 +44,8 @@ export type SystemRow = {
   load15: number | null; ncpu: number | null; memUsedPct: number | null;
   memTotalMb: number | null; memAvailMb: number | null; diskUsedPct: number | null;
   diskFreeGb: number | null; diskTotalGb: number | null; cpuTempC: number | null;
-  uptimeS: number | null;
+  uptimeS: number | null; wifiSignalDbm: number | null; wifiLinkQuality: number | null;
+  wifiBssid: string | null; wifiFreqMhz: number | null; wifiBssidChanges: number | null;
 };
 
 export const EVENTS_CAP = 500;
@@ -68,6 +69,11 @@ function num(v: unknown): number | null {
     return Number.isFinite(n) ? n : null;
   }
   return null;
+}
+
+/** PostgreSQL INT fields reject fractions and values outside the signed 32-bit range. */
+function int32(n: number | null): number | null {
+  return n !== null && Number.isInteger(n) && n >= -2_147_483_648 && n <= 2_147_483_647 ? n : null;
 }
 
 /** Text the way node-postgres would have sent it: strings as-is, objects as JSON, else String(). */
@@ -196,6 +202,7 @@ export function parseSystem(body: unknown): SystemRow | null {
   const sys = obj(b?.system);
   const ts = sys ? tsOf(sys.ts) : null;
   if (!sys || ts === null) return null;
+  const bssid = typeof sys.wifi_bssid === "string" ? sys.wifi_bssid.trim() : null;
   return {
     ts,
     cpuPct: num(sys.cpu_pct), load1: num(sys.load1), load5: num(sys.load5), load15: num(sys.load15),
@@ -203,5 +210,8 @@ export function parseSystem(body: unknown): SystemRow | null {
     memAvailMb: num(sys.mem_avail_mb), diskUsedPct: num(sys.disk_used_pct),
     diskFreeGb: num(sys.disk_free_gb), diskTotalGb: num(sys.disk_total_gb),
     cpuTempC: num(sys.cpu_temp_c), uptimeS: num(sys.uptime_s),
+    wifiSignalDbm: int32(num(sys.wifi_signal_dbm)), wifiLinkQuality: int32(num(sys.wifi_link_quality)),
+    wifiBssid: bssid !== null && bssid.length <= 32 ? bssid : null,
+    wifiFreqMhz: int32(num(sys.wifi_freq_mhz)), wifiBssidChanges: int32(num(sys.wifi_bssid_changes)),
   };
 }

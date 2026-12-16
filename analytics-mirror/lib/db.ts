@@ -1,3 +1,4 @@
+/** @purpose Ensure mirror schemas and query the Pi's telemetry, events, and system health. */
 import { sql } from "@/lib/sql";
 
 // One reading row per pump per push. The Pi sends a snapshot every ~60s; the time series
@@ -190,17 +191,48 @@ export async function recentEvents({ filter, limit }: { filter: EventFilter; lim
 }
 
 // Pi system-health mirror (bridge/sysstat.py → exporter): CPU%, load, RAM, disk-on-DB-volume,
-// SoC temp, uptime. The Pi attaches its latest row each push; we keep the time series here for
-// the Advanced-page "Pi health" card. Latest-per-push upsert (id=ts) keeps it append-only-ish.
-export async function ensureSystemSchema() {
-  await sql`CREATE TABLE IF NOT EXISTS system_stats (
-    ts DOUBLE PRECISION PRIMARY KEY,
-    cpu_pct REAL, load1 REAL, load5 REAL, load15 REAL, ncpu INT,
-    mem_used_pct REAL, mem_total_mb INT, mem_avail_mb INT,
-    disk_used_pct REAL, disk_free_gb REAL, disk_total_gb REAL,
-    cpu_temp_c REAL, uptime_s REAL
-  )`;
-  await sql`CREATE INDEX IF NOT EXISTS idx_system_stats_ts ON system_stats (ts DESC)`;
+// SoC temp, uptime, Wi-Fi link. The Pi attaches its latest row each push; we keep the time series
+// for the Advanced-page "Pi health" card and link diagnostics. Latest-per-push upsert (id=ts).
+let systemSchemaPromise: Promise<void> | undefined;
+
+export function ensureSystemSchema(): Promise<void> {
+  // Share setup across concurrent requests and retain success for this warm instance.
+  // Re-running the five ALTERs on every push adds round-trips and table locks; a failed
+  // setup must remain retryable on the next read or ingest.
+  if (!systemSchemaPromise) {
+    systemSchemaPromise = (async () => {
+      await sql`CREATE TABLE IF NOT EXISTS system_stats (
+        ts DOUBLE PRECISION PRIMARY KEY,
+        cpu_pct REAL, load1 REAL, load5 REAL, load15 REAL, ncpu INT,
+        mem_used_pct REAL, mem_total_mb INT, mem_avail_mb INT,
+        disk_used_pct REAL, disk_free_gb REAL, disk_total_gb REAL,
+        cpu_temp_c REAL, uptime_s REAL
+      )`;
+      // Additive upgrades also cover existing tables and rows from older bridge versions.
+      await sql`ALTER TABLE system_stats ADD COLUMN IF NOT EXISTS wifi_signal_dbm INT`;
+      await sql`ALTER TABLE system_stats ADD COLUMN IF NOT EXISTS wifi_link_quality INT`;
+      await sql`ALTER TABLE system_stats ADD COLUMN IF NOT EXISTS wifi_bssid TEXT`;
+      await sql`ALTER TABLE system_stats ADD COLUMN IF NOT EXISTS wifi_freq_mhz INT`;
+      await sql`ALTER TABLE system_stats ADD COLUMN IF NOT EXISTS wifi_bssid_changes INT`;
+      await sql`CREATE INDEX IF NOT EXISTS idx_system_stats_ts ON system_stats (ts DESC)`;
+    })().catch((err: unknown) => {
+      systemSchemaPromise = undefined;
+      throw err;
+    });
+  }
+  return systemSchemaPromise;
+}
+
+/** Repair an older schema on a read too, so last-known health survives a deploy while the Pi is offline. */
+async function withSystemSchemaRetry<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (err) {
+    if (!err || typeof err !== "object" || !("code" in err) ||
+        (err.code !== "42703" && err.code !== "42P01")) throw err;
+    await ensureSystemSchema();
+    return read(); // Retry once; other errors and a failed repair still reach the caller.
+  }
 }
 
 export type SystemStat = {
@@ -208,22 +240,25 @@ export type SystemStat = {
   load15: number | null; ncpu: number | null; mem_used_pct: number | null;
   mem_total_mb: number | null; mem_avail_mb: number | null; disk_used_pct: number | null;
   disk_free_gb: number | null; disk_total_gb: number | null; cpu_temp_c: number | null;
-  uptime_s: number | null;
+  uptime_s: number | null; wifi_signal_dbm: number | null; wifi_link_quality: number | null;
+  wifi_bssid: string | null; wifi_freq_mhz: number | null; wifi_bssid_changes: number | null;
 };
 
 export async function latestSystemStat(): Promise<SystemStat | null> {
-  const { rows } = await sql<SystemStat>`
+  const { rows } = await withSystemSchemaRetry(() => sql<SystemStat>`
     SELECT ts, cpu_pct, load1, load5, load15, ncpu, mem_used_pct, mem_total_mb,
-           mem_avail_mb, disk_used_pct, disk_free_gb, disk_total_gb, cpu_temp_c, uptime_s
-    FROM system_stats ORDER BY ts DESC LIMIT 1`;
+           mem_avail_mb, disk_used_pct, disk_free_gb, disk_total_gb, cpu_temp_c, uptime_s,
+           wifi_signal_dbm, wifi_link_quality, wifi_bssid, wifi_freq_mhz, wifi_bssid_changes
+    FROM system_stats ORDER BY ts DESC LIMIT 1`);
   return rows[0] ?? null;
 }
 
 export async function recentSystemStats(hours: number): Promise<SystemStat[]> {
   const since = Date.now() / 1000 - hours * 3600;
-  const { rows } = await sql<SystemStat>`
+  const { rows } = await withSystemSchemaRetry(() => sql<SystemStat>`
     SELECT ts, cpu_pct, load1, load5, load15, ncpu, mem_used_pct, mem_total_mb,
-           mem_avail_mb, disk_used_pct, disk_free_gb, disk_total_gb, cpu_temp_c, uptime_s
-    FROM system_stats WHERE ts >= ${since} ORDER BY ts ASC`;
+           mem_avail_mb, disk_used_pct, disk_free_gb, disk_total_gb, cpu_temp_c, uptime_s,
+           wifi_signal_dbm, wifi_link_quality, wifi_bssid, wifi_freq_mhz, wifi_bssid_changes
+    FROM system_stats WHERE ts >= ${since} ORDER BY ts ASC`);
   return rows;
 }
