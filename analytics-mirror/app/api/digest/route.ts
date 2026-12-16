@@ -11,6 +11,7 @@
 import { NextResponse } from "next/server";
 import { sql } from "@/lib/sql";
 import { isAuthed } from "@/lib/auth";
+import { digestAccess } from "@/lib/digest-auth";
 import { normalizePi, normalizeHub, esc } from "@/lib/pi-tile";
 import { summarizeAlerts, alertsHeadline, type AlertRow } from "@/lib/alerts-digest";
 import {
@@ -442,18 +443,22 @@ async function buildDigest() {
 
 export async function GET(req: Request) {
   const url = new URL(req.url);
-  const secret = process.env.CRON_SECRET ?? "";
-  const isCron = !!secret && req.headers.get("authorization") === `Bearer ${secret}`;
-  const hasKey = !!secret && url.searchParams.get("key") === secret;
-  if (!isCron && !hasKey && !isAuthed()) {
+  // Constant-time CRON_SECRET check, cron / ?key= / session rules: lib/digest-auth.ts
+  const access = digestAccess({
+    authorization: req.headers.get("authorization"),
+    keyParam: url.searchParams.get("key"),
+    sendParam: url.searchParams.get("send"),
+    secret: process.env.CRON_SECRET ?? "",
+    sessionAuthed: isAuthed(),
+  });
+  if (!access.allowed) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
   const digest = await buildDigest();
 
   // Browser hits preview by default; only the cron (or an explicit ?send=1) emails.
-  const wantSend = isCron || url.searchParams.get("send") === "1";
-  if (!wantSend) {
+  if (!access.send) {
     return new Response(digest.html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 
@@ -462,16 +467,26 @@ export async function GET(req: Request) {
   if (!apiKey || !to) {
     return NextResponse.json({ skipped: "RESEND_API_KEY / DIGEST_TO not configured" });
   }
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      from: process.env.DIGEST_FROM ?? "A2W Control <onboarding@resend.dev>",
-      to: [to],
-      subject: digest.subject,
-      html: digest.html,
-    }),
-  });
+  // Bounded so a slow Resend answers 504 instead of hanging the cron function to its platform limit.
+  let res: Response;
+  try {
+    res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from: process.env.DIGEST_FROM ?? "A2W Control <onboarding@resend.dev>",
+        to: [to],
+        subject: digest.subject,
+        html: digest.html,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (e) {
+    if ((e as { name?: string } | null)?.name === "TimeoutError") {
+      return NextResponse.json({ error: "resend timed out" }, { status: 504 });
+    }
+    throw e;
+  }
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     return NextResponse.json({ error: "resend failed", status: res.status, body }, { status: 502 });
