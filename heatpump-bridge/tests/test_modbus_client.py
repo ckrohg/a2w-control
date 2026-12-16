@@ -300,7 +300,8 @@ def test_as_dict_error_rate_is_zero_with_no_polls():
     assert set(d) == {
         "ok_polls", "error_polls", "timeouts", "io_errors", "exception_responses",
         "connect_failures", "reconnects", "consecutive_failures", "last_ok_ts",
-        "last_error_category", "error_rate",
+        "last_error_category", "error_rate", "crc_errors", "mismatched_frames",
+        "slow_requests", "last_rtt_ms", "max_rtt_ms",
     }
 
 
