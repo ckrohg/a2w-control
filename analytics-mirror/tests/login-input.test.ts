@@ -1,14 +1,13 @@
-// @purpose node:assert suite for lib/login-input.ts — the body parsing behind the two public
-// sign-in routes. Drives readLoginPassword / readPasskeyResponse (exactly what app/api/login and
-// app/api/webauthn/auth/verify call) with constructed Requests: not JSON, JSON that isn't an
-// object, wrong field types, empty and over-long passwords, incomplete WebAuthn assertions, and
-// bodies over BODY_MAX_BYTES (declared, undeclared and streamed) all come back as a fixed 400/413
-// that never echoes the input; well-formed bodies pass through untouched. No Next import.
+// @purpose node:assert suite for lib/login-input.ts — request-body parsing behind password
+// sign-in, passkey sign-in and passkey registration. Constructed Requests cover malformed JSON,
+// wrong field types, incomplete WebAuthn responses, label normalization and body-size caps
+// (declared, undeclared and streamed). Failures are fixed 400/413 responses that never echo the
+// input; well-formed credential responses pass through untouched. No Next import.
 // Run: npx tsx tests/login-input.test.ts
 import assert from "node:assert/strict";
 import {
-  BODY_MAX_BYTES, PASSWORD_MAX_LEN, CRED_ID_MAX_LEN,
-  readJsonBody, readLoginPassword, readPasskeyResponse,
+  BODY_MAX_BYTES, REGISTRATION_BODY_MAX_BYTES, PASSWORD_MAX_LEN, CRED_ID_MAX_LEN,
+  readJsonBody, readLoginPassword, readPasskeyResponse, parseRegistrationBody, readRegistrationBody,
 } from "../lib/login-input";
 
 let n = 0;
@@ -47,6 +46,20 @@ const goodAssertion = () => ({
     authenticatorData: "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
     signature: "MEUCIQ",
     userHandle: "YTJ3LW93bmVy",
+  },
+  clientExtensionResults: {},
+  authenticatorAttachment: "platform",
+});
+
+/** A well-formed registration response; these placeholder strings are shape-checked only. */
+const goodRegistration = () => ({
+  id: "AbCd-_12",
+  rawId: "AbCd-_12",
+  type: "public-key",
+  response: {
+    clientDataJSON: "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0",
+    attestationObject: "o2NmbXRkbm9uZQ",
+    transports: ["internal", "hybrid"],
   },
   clientExtensionResults: {},
   authenticatorAttachment: "platform",
@@ -171,6 +184,100 @@ async function main() {
     const big = goodAssertion();
     big.response.signature = "A".repeat(BODY_MAX_BYTES);
     assertFail(await readPasskeyResponse(postJson({ response: big })), 413, "oversized");
+  });
+
+  // --- parseRegistrationBody / readRegistrationBody (app/api/webauthn/register/verify) ---
+
+  await t("registration: a well-formed response passes through unchanged", async () => {
+    const response = goodRegistration();
+    const parsed = parseRegistrationBody({ response, label: "  laptop  " });
+    assert.ok(parsed);
+    assert.equal(parsed.response, response);
+    assert.equal(parsed.label, "laptop");
+    assert.deepEqual(await readRegistrationBody(postJson({ response, label: "laptop" })), {
+      ok: true, response, label: "laptop",
+    });
+    const { transports: _t, ...bare } = response.response;
+    assert.ok(parseRegistrationBody({ response: { ...response, response: bare } }));
+    assert.ok(parseRegistrationBody({ response: { ...response, response: { ...bare, transports: [] } } }));
+    const maxId = "A".repeat(CRED_ID_MAX_LEN);
+    assert.ok(parseRegistrationBody({ response: { ...response, id: maxId, rawId: maxId } }));
+  });
+
+  await t("registration: body or response missing / not an object → null and 400", async () => {
+    for (const v of [null, 1, MARK, [], {}, { response: null }, { response: MARK }, { response: [] }]) {
+      assert.equal(parseRegistrationBody(v), null, JSON.stringify(v));
+      assertFail(await readRegistrationBody(postJson(v)), 400, JSON.stringify(v));
+    }
+  });
+
+  await t("registration: required credential fields missing, mistyped or empty → null", async () => {
+    const cases: Array<[string, (a: any) => void]> = [
+      ["no id", (a) => delete a.id],
+      ["id number", (a) => (a.id = 42)],
+      ["id empty", (a) => (a.id = "")],
+      ["id too long", (a) => (a.id = "A".repeat(CRED_ID_MAX_LEN + 1))],
+      ["no rawId", (a) => delete a.rawId],
+      ["rawId array", (a) => (a.rawId = [MARK])],
+      ["rawId empty", (a) => (a.rawId = "")],
+      ["rawId too long", (a) => (a.rawId = "A".repeat(CRED_ID_MAX_LEN + 1))],
+      ["no type", (a) => delete a.type],
+      ["type wrong", (a) => (a.type = MARK)],
+      ["no response", (a) => delete a.response],
+      ["response string", (a) => (a.response = MARK)],
+      ["response array", (a) => (a.response = [])],
+      ["no clientDataJSON", (a) => delete a.response.clientDataJSON],
+      ["clientDataJSON number", (a) => (a.response.clientDataJSON = 1)],
+      ["clientDataJSON empty", (a) => (a.response.clientDataJSON = "")],
+      ["no attestationObject", (a) => delete a.response.attestationObject],
+      ["attestationObject object", (a) => (a.response.attestationObject = {})],
+      ["attestationObject empty", (a) => (a.response.attestationObject = "")],
+      ["transports string", (a) => (a.response.transports = "internal")],
+      ["transports null", (a) => (a.response.transports = null)],
+      ["transports mixed array", (a) => (a.response.transports = ["internal", 1])],
+    ];
+    for (const [label, mutate] of cases) {
+      const response = goodRegistration();
+      mutate(response);
+      assert.equal(parseRegistrationBody({ response }), null, label);
+      assertFail(await readRegistrationBody(postJson({ response })), 400, label);
+    }
+  });
+
+  await t("registration: labels must be strings, are trimmed to 64 and default to device", async () => {
+    const response = goodRegistration();
+    for (const label of [null, 1, false, {}, [MARK]]) {
+      assert.equal(parseRegistrationBody({ response, label }), null, JSON.stringify(label));
+      assertFail(await readRegistrationBody(postJson({ response, label })), 400, "non-string label");
+    }
+    const label = "  " + "x".repeat(80) + "  ";
+    assert.equal(parseRegistrationBody({ response, label })?.label, "x".repeat(64));
+    assert.equal(parseRegistrationBody({ response })?.label, "device");
+    assert.equal(parseRegistrationBody({ response, label: "" })?.label, "device");
+    assert.equal(parseRegistrationBody({ response, label: "   " })?.label, "device");
+  });
+
+  await t("registration: attestation larger than the sign-in cap and exactly 64 KB is accepted", async () => {
+    const response = goodRegistration();
+    response.response.attestationObject = "A".repeat(BODY_MAX_BYTES);
+    assert.equal((await readRegistrationBody(postJson({ response }))).ok, true);
+    response.response.attestationObject = "";
+    const padding = REGISTRATION_BODY_MAX_BYTES - JSON.stringify({ response }).length;
+    response.response.attestationObject = "A".repeat(padding);
+    const at = JSON.stringify({ response });
+    assert.equal(new TextEncoder().encode(at).byteLength, 64 * 1024);
+    assert.equal((await readRegistrationBody(post(at))).ok, true);
+    assertFail(await readRegistrationBody(post(at + " ")), 413, "one byte over cap");
+  });
+
+  await t("registration: not JSON → 400; oversized declared or streamed bodies → 413", async () => {
+    assertFail(await readRegistrationBody(post(MARK)), 400, "not json");
+    const declared = post("{}", {
+      "Content-Type": "application/json", "Content-Length": String(REGISTRATION_BODY_MAX_BYTES + 1),
+    });
+    assertFail(await readRegistrationBody(declared), 413, "declared over cap");
+    assert.equal(declared.bodyUsed, false, "oversized declared body must not be read");
+    assertFail(await readRegistrationBody(postStream("x".repeat(4096), 32)), 413, "stream over cap");
   });
 
   console.log(`login-input: ${n} passed`);
