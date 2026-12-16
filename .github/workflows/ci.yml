@@ -109,16 +109,25 @@ jobs:
 
   # The ops scripts' own offline tests (no network, no live system): drift-check's classifier of
   # phase_b results (a string phaseb.ts writes must never read as STALE drift) and deploy-gate's
-  # #113 replay. Both need only bash, jq and curl, which the runner image has. The local-restore analysis scripts'
+  # #113 replay, plus the bridge watchdog's restart/reboot ladder with stubbed commands and the Pi
+  # updater's deploy/rollback paths using local Git and stub services. These need bash, git, jq, curl and
+  # python3, which the runner image has. The local-restore analysis scripts'
   # pure logic (scripts/element-calibration.test.ts, #301; scripts/dhw-morning.test.ts) are node:assert scripts under
   # tsx: they run on the hub's locked tsx (a hub devDependency, so `npm ci` there is enough). element-calibration.ts
   # imports nothing; dhw-morning.ts imports only planner/src/dhw.ts, which imports nothing.
+  # laghold-replay-sim imports planner/src/{laghold,pumphealth,stagewatch,shadow}.ts; their
+  # transitive runtime imports (alertemail, hub, storm, dhw) use no npm packages. The #89
+  # query-pack check uses only Node built-ins and reads the declared schema as text.
+  # ci-wiring runs first to catch script checks omitted here and missing service `npm test` steps.
   script-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: bash scripts/ci-wiring.test.sh
       - run: bash scripts/drift-check.test.sh
       - run: bash scripts/deploy-gate.test.sh
+      - run: bash scripts/bridge-watchdog.test.sh
+      - run: bash scripts/pi-update.test.sh
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -128,3 +137,5 @@ jobs:
         working-directory: hub
       - run: node --import ./hub/node_modules/tsx/dist/loader.mjs scripts/element-calibration.test.ts
       - run: node --import ./hub/node_modules/tsx/dist/loader.mjs scripts/dhw-morning.test.ts
+      - run: node --import ./hub/node_modules/tsx/dist/loader.mjs scripts/laghold-replay-sim.test.ts
+      - run: node --import ./hub/node_modules/tsx/dist/loader.mjs scripts/q3-test-night-89.check.ts
